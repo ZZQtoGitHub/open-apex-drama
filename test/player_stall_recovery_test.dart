@@ -219,11 +219,13 @@ void main() {
     );
     expect(attempts, 1);
     expect(find.text('播放器初始化失败'), findsOneWidget);
+    expect(find.text('重试').hitTestable(), findsOneWidget);
     await tester.tap(find.text('重试'));
     await settleOpen(tester);
     expect(attempts, 2);
     expect(find.text('播放器初始化失败'), findsOneWidget);
     expect(player.opens, isEmpty);
+    expect(find.text('重试').hitTestable(), findsOneWidget);
     await tester.tap(find.text('重试'));
     await settleOpen(tester);
     expect(attempts, 3);
@@ -245,11 +247,15 @@ void main() {
     first.tickPosition(const Duration(seconds: 19));
     first.failDecode();
     await tester.pump();
+    // 与诊断回归测试一致：订阅取消可能在真实微任务队列完成。
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
     expect(first.disposalCount, 1);
     await tester.tap(find.byIcon(Icons.skip_next_rounded));
     await tester.pump();
     expect(creations, 1);
     first.disposalGate.complete();
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
     await settleOpen(tester);
     expect(first.disposalCount, 1);
     expect(creations, 2);
@@ -300,6 +306,7 @@ void main() {
       expect(player.opens, expected);
       expect(repo.invalidated, hasLength(1));
 
+      expect(find.text('重试').hitTestable(), findsOneWidget);
       await tester.tap(find.text('重试'));
       await settleOpen(tester);
       expect(find.text('播放失败，请稍后重试'), findsNothing);

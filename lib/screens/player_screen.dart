@@ -5628,11 +5628,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         ),
                       // 连播过渡期间不显示加载圈：片尾到下一集起播之间只该
                       // 保留画面，不该出现"正在加载一集"的观感。
-                      if (_loading && !_autoAdvanceTransition)
-                        const _CenteredStatus(loading: true),
-                      if (_error != null)
-                        _CenteredStatus(message: _error!, onRetry: _retryFromError),
-                      // 后台编译提示：非阻塞、不拦截点击，避开顶栏控制区。
+                       if (_loading && !_autoAdvanceTransition)
+                         const _CenteredStatus(loading: true),
+                       // 后台编译提示：非阻塞、不拦截点击，避开顶栏控制区。
                       if (_srCompilingShader != null &&
                           !_loading &&
                           !_autoAdvanceTransition &&
@@ -5918,8 +5916,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             ),
                           ),
                         ),
-                      ),
-                      // 竖屏播放横屏片源：黑边里的「全屏」快捷入口，水平居中。
+                       ),
+                       // 控制层的渐变 DecoratedBox 本身会命中点击；重试入口必须
+                       // 置于其上方，否则错误提示可见，但手指点不到按钮。
+                       if (_error != null)
+                         _CenteredStatus(message: _error!, onRetry: _retryFromError),
+                       // 竖屏播放横屏片源：黑边里的「全屏」快捷入口，水平居中。
                       // 刻意放在控制层外面——它不随控制层自动隐藏，
                       // 否则画面一暗用户就没机会发现这个入口。
                       if (showFullscreenHint)
