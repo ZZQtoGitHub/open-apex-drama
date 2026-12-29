@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import 'package:apexduanju/app_state/danmaku_prefs.dart';
+import 'package:apexduanju/app_state/playback_prefs.dart';
 import 'package:apexduanju/data/mock_data.dart';
 import 'package:apexduanju/data/remote/openhongguo_service.dart';
 import 'package:apexduanju/data/repository/mock_repositories.dart';
@@ -13,10 +17,65 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit/media_kit.dart' show PlayerLog;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/fake_clock.dart';
 import 'support/fake_platform_player.dart';
+
+class _StreamErrorPlayer extends FakePlatformPlayer {
+  void fail() => errorController.add('network error ${opens.length}');
+
+  List<String> get opens =>
+      calls.where((call) => call.startsWith('open:')).toList();
+}
+
+class _RetiringPlayer extends _StreamErrorPlayer {
+  final release = Completer<void>();
+  int disposalCount = 0;
+
+  void failDecode() {
+    logController.add(PlayerLog(
+      prefix: 'test',
+      level: 'error',
+      text: 'mediacodec failed to start',
+    ));
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposalCount++;
+    await release.future;
+    await super.dispose();
+  }
+}
+
+class _RecoveryRepository extends MockPlaybackRepository {
+  _RecoveryRepository({this.backup = '', this.pendingCues});
+
+  static const String primary = 'https://cdn.example/main.mp4';
+  final String backup;
+  final Completer<List<DanmakuCue>>? pendingCues;
+  final List<String> invalidated = <String>[];
+  final List<String> cueRequests = <String>[];
+
+  @override
+  Future<PlaybackBundle> resolve(String episodeId) async => PlaybackBundle(
+    episodeId: episodeId,
+    streams: <StreamInfo>[
+      StreamInfo(definition: '720p', url: primary, backupUrl: backup),
+    ],
+  );
+
+  @override
+  void invalidate(String episodeId) => invalidated.add(episodeId);
+
+  @override
+  Future<List<DanmakuCue>> danmaku(String seriesId, String episodeId) {
+    cueRequests.add(episodeId);
+    return pendingCues?.future ?? super.danmaku(seriesId, episodeId);
+  }
+}
 
 /// 测试专用仓库：返回一条带备用地址的流，其余接口复用 Mock 实现。
 class _BackupPlaybackRepository implements PlaybackRepository {
@@ -99,6 +158,207 @@ void main() {
       return player;
     },
   );
+
+  Future<void> settleOpen(WidgetTester tester) async {
+    // 分集 300ms + endOfFrame + 350ms；分步走完，避免跨过控制栏的隐藏时间。
+    for (int i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+  }
+
+  Future<_StreamErrorPlayer> pumpStream(
+    WidgetTester tester,
+    _RecoveryRepository repo, {
+    Size size = const Size(400, 800),
+    _StreamErrorPlayer? initial,
+    FakePlatformPlayer Function()? factory,
+    bool expectFailure = false,
+  }) async {
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final player = initial ?? _StreamErrorPlayer();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+          playbackRepositoryProvider.overrideWithValue(repo),
+          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light,
+          home: PlayerScreen(
+            drama: mockHero,
+            environment: PlayerEnvironment(
+              now: clock.now,
+              platformPlayerFactory: factory ?? () => player,
+            ),
+          ),
+        ),
+      ),
+    );
+    await settleOpen(tester);
+    if (!expectFailure) {
+      expect(player.opens, <String>['open:${_RecoveryRepository.primary}']);
+    }
+    return player;
+  }
+
+  testWidgets('创建失败后仅用户重试时再建，连续失败仍可手动恢复', (tester) async {
+    final player = _StreamErrorPlayer();
+    int attempts = 0;
+    await pumpStream(
+      tester,
+      _RecoveryRepository(),
+      initial: player,
+      expectFailure: true,
+      factory: () {
+        if (++attempts <= 2) throw StateError('test player unavailable');
+        return player;
+      },
+    );
+    expect(attempts, 1);
+    expect(find.text('播放器初始化失败'), findsOneWidget);
+    await tester.tap(find.text('重试'));
+    await settleOpen(tester);
+    expect(attempts, 2);
+    expect(find.text('播放器初始化失败'), findsOneWidget);
+    expect(player.opens, isEmpty);
+    await tester.tap(find.text('重试'));
+    await settleOpen(tester);
+    expect(attempts, 3);
+    expect(find.text('播放器初始化失败'), findsNothing);
+    expect(player.opens, hasLength(1));
+  });
+
+  testWidgets('软解重建销毁中换集只接管一次，不把旧进度带给新集', (tester) async {
+    final first = _RetiringPlayer();
+    final next = _StreamErrorPlayer();
+    int creations = 0;
+    await pumpStream(
+      tester,
+      _RecoveryRepository(),
+      size: const Size(800, 400),
+      initial: first,
+      factory: () => ++creations == 1 ? first : next,
+    );
+    first.tickPosition(const Duration(seconds: 19));
+    first.failDecode();
+    await tester.pump();
+    expect(first.disposalCount, 1);
+    await tester.tap(find.byIcon(Icons.skip_next_rounded));
+    await tester.pump();
+    expect(creations, 1);
+    first.release.complete();
+    await settleOpen(tester);
+    expect(first.disposalCount, 1);
+    expect(creations, 2);
+    expect(next.opens, hasLength(1));
+    expect(next.calls.where((call) => call.startsWith('seek:')), isEmpty);
+    next.emitEpisodeEnd();
+    await settleOpen(tester);
+    expect(next.opens, hasLength(2), reason: '接管后 completed 仍应能触发连播');
+  });
+
+  testWidgets('在线流已停止播放且未缓冲时，同轮连续 error 只恢复一次', (tester) async {
+    final repo = _RecoveryRepository();
+    final player = await pumpStream(tester, repo);
+    await player.pause();
+    expect(player.state.playing, isFalse);
+    expect(player.state.buffering, isFalse);
+    player.fail();
+    player.fail();
+    await settleOpen(tester);
+    expect(repo.invalidated, hasLength(1));
+    expect(player.opens, hasLength(2));
+  });
+
+  for (final backup in <String>['https://cdn.example/backup.mp4', '']) {
+    testWidgets('${backup.isEmpty ? '无' : '有'}备用地址时持续报错有界，手动重试重置额度', (
+      WidgetTester tester,
+    ) async {
+      const mainOpen = 'open:${_RecoveryRepository.primary}';
+      final repo = _RecoveryRepository(backup: backup);
+      final player = await pumpStream(tester, repo);
+      final expected = <String>[mainOpen];
+      if (backup.isNotEmpty) {
+        player.fail();
+        await settleOpen(tester);
+        expected.add('open:$backup');
+        expect(player.opens, expected);
+        expect(repo.invalidated, isEmpty);
+      }
+      player.fail();
+      await settleOpen(tester);
+      expected.add(mainOpen);
+      expect(player.opens, expected);
+      expect(repo.invalidated, <String>['${mockHero.id}-ep1']);
+
+      player.fail();
+      await settleOpen(tester);
+      expect(find.text('播放失败，请稍后重试'), findsOneWidget);
+      expect(player.opens, expected);
+      expect(repo.invalidated, hasLength(1));
+
+      await tester.tap(find.text('重试'));
+      await settleOpen(tester);
+      expect(find.text('播放失败，请稍后重试'), findsNothing);
+      player.fail();
+      await settleOpen(tester);
+      expect(player.opens, <String>[
+        ...expected,
+        mainOpen,
+        if (backup.isEmpty) mainOpen else 'open:$backup',
+      ]);
+      expect(repo.invalidated, hasLength(backup.isEmpty ? 2 : 1));
+    });
+  }
+
+  testWidgets('上一集用过重解析后，连播的新集仍有独立的重解析额度', (tester) async {
+    final bool previous = autoPlayNotifier.value;
+    addTearDown(() => autoPlayNotifier.value = previous);
+    autoPlayNotifier.value = true;
+    final repo = _RecoveryRepository();
+    final player = await pumpStream(tester, repo);
+    player.fail();
+    await settleOpen(tester);
+    expect(repo.invalidated, <String>['${mockHero.id}-ep1']);
+    player.emitEpisodeEnd();
+    await settleOpen(tester);
+    expect(player.opens, hasLength(3));
+    player.fail();
+    await settleOpen(tester);
+    expect(repo.invalidated, <String>['${mockHero.id}-ep1', '${mockHero.id}-ep2']);
+    expect(player.opens, hasLength(4));
+  });
+
+  testWidgets('手机关弹幕不请求，开启后同集恢复不重复发起在途请求', (tester) async {
+    final bool previous = danmakuEnabledNotifier.value;
+    addTearDown(() => danmakuEnabledNotifier.value = previous);
+    danmakuEnabledNotifier.value = false;
+    final cues = Completer<List<DanmakuCue>>();
+    final repo = _RecoveryRepository(pendingCues: cues);
+    final player = await pumpStream(tester, repo);
+    expect(repo.cueRequests, isEmpty);
+    await tester.tap(find.byIcon(Icons.subtitles_off_rounded));
+    await tester.pump();
+    expect(repo.cueRequests, <String>['${mockHero.id}-ep1']);
+    player.fail();
+    await settleOpen(tester);
+    expect(player.opens, hasLength(2));
+    expect(repo.cueRequests, hasLength(1));
+    cues.complete(const <DanmakuCue>[]);
+    await tester.pump();
+  });
+
+  testWidgets('Android 大屏关闭弹幕仍沿用原有主动加载', (tester) async {
+    final bool previous = danmakuEnabledNotifier.value;
+    addTearDown(() => danmakuEnabledNotifier.value = previous);
+    danmakuEnabledNotifier.value = false;
+    final repo = _RecoveryRepository();
+    await pumpStream(tester, repo, size: const Size(1280, 720));
+    expect(repo.cueRequests, <String>['${mockHero.id}-ep1']);
+  });
 
   testWidgets('进度停滞 20 秒后用备用地址重开', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1280, 720);

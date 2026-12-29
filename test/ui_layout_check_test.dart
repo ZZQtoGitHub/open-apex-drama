@@ -1264,7 +1264,7 @@ void main() {
     expect(find.text('新剧榜'), findsOneWidget);
     expect(find.text('完结榜'), findsOneWidget);
 
-    // 点 Tab 换 rankPageProvider([contentId, boardId]) 的数据源。
+    // 点 Tab 换 rankPageProvider((contentId:…, boardId:…)) 的数据源。
     await tester.tap(find.text('新剧榜'));
     await tester.pumpAndSettle();
     expect(find.text('热播榜'), findsOneWidget);

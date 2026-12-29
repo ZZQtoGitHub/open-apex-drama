@@ -33,7 +33,8 @@ class AppShell extends ConsumerStatefulWidget {
 class _AppShellState extends ConsumerState<AppShell> {
   // IndexedStack 页索引（与两套导航条目的 tab 一致）：
   // 0 首页 / 1 分类 / 2 看剧 / 3 榜单 / 4 最近更新 / 5 追剧 / 6 我的。
-  // 榜单、最近更新只有桌面侧边栏展示，移动端底部导航不含，但页始终在栈内。
+  // 榜单、最近更新只有桌面侧边栏展示，移动端底部导航不含；槽位始终在栈内，
+  // 页面本身按首次访问挂载。
   static const int _rankTab = 3;
   static const int _updatesTab = 4;
   static const int _followingTabIndex = 5;
@@ -44,6 +45,19 @@ class _AppShellState extends ConsumerState<AppShell> {
 
   int _index = 0;
   FollowingTab _followingTab = FollowingTab.continueWatching;
+
+  /// Only the first tab is mounted at startup. Other primary pages are mounted
+  /// on first navigation and then kept in the stack so their scroll position,
+  /// focus and local state survive tab switches exactly as before.
+  final List<bool> _visited = <bool>[
+    true,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+  ];
 
   /// 桌面侧边栏收起态（只显示图标），由侧边栏底部按钮切换，仅会话内生效。
   bool _sideNavCollapsed = false;
@@ -199,18 +213,70 @@ class _AppShellState extends ConsumerState<AppShell> {
     if (index == _index) {
       return;
     }
-    setState(() => _index = index);
+    setState(() {
+      _visited[index] = true;
+      _index = index;
+    });
   }
 
   void _openFollowing(FollowingTab tab) {
     setState(() {
+      _visited[_followingTabIndex] = true;
       _index = _followingTabIndex;
       _followingTab = tab;
     });
   }
 
   void _openCategory() {
-    setState(() => _index = 1);
+    setState(() {
+      _visited[1] = true;
+      _index = 1;
+    });
+  }
+
+  /// Build only pages that have been visited. The slots stay in their original
+  /// index order, so replacing a placeholder with a page does not move any
+  /// mounted page and [IndexedStack] continues to preserve its State objects.
+  List<Widget> _buildPageSlots() {
+    return <Widget>[
+      if (_visited[0])
+        HomeScreen(
+          onOpenRankTab: () => _selectTab(_rankTab),
+          onOpenUpdatesTab: () => _selectTab(_updatesTab),
+        )
+      else
+        const SizedBox.shrink(),
+      if (_visited[1]) const CategoryScreen() else const SizedBox.shrink(),
+      if (_visited[2])
+        WatchFeedScreen(
+          active: _index == 2 && !(_remoteInput && _navHasFocus),
+        )
+      else
+        const SizedBox.shrink(),
+      if (_visited[3])
+        const RankScreen(showBack: false)
+      else
+        const SizedBox.shrink(),
+      if (_visited[4])
+        const RecentUpdatesScreen(showBack: false)
+      else
+        const SizedBox.shrink(),
+      if (_visited[5])
+        FollowingScreen(
+          selectedTab: _followingTab,
+          onTabChanged: (FollowingTab tab) =>
+              setState(() => _followingTab = tab),
+        )
+      else
+        const SizedBox.shrink(),
+      if (_visited[6])
+        ProfileScreen(
+          onOpenFollowing: _openFollowing,
+          onOpenCategory: _openCategory,
+        )
+      else
+        const SizedBox.shrink(),
+    ];
   }
 
   @override
@@ -240,29 +306,7 @@ class _AppShellState extends ConsumerState<AppShell> {
           final Widget content = IndexedStack(
             key: _contentKey,
             index: _index,
-            children: <Widget>[
-              HomeScreen(
-                onOpenRankTab: () => _selectTab(_rankTab),
-                onOpenUpdatesTab: () => _selectTab(_updatesTab),
-              ),
-              const CategoryScreen(),
-              // 焦点停在导航上时停播只对遥控器成立：触屏下 _navHasFocus
-              // 可能是上一次遥控留下的，不能继续压着看剧的 active。
-              WatchFeedScreen(
-                active: _index == 2 && !(_remoteInput && _navHasFocus),
-              ),
-              const RankScreen(showBack: false),
-              const RecentUpdatesScreen(showBack: false),
-              FollowingScreen(
-                selectedTab: _followingTab,
-                onTabChanged: (FollowingTab tab) =>
-                    setState(() => _followingTab = tab),
-              ),
-              ProfileScreen(
-                onOpenFollowing: _openFollowing,
-                onOpenCategory: _openCategory,
-              ),
-            ],
+            children: _buildPageSlots(),
           );
 
           return PopScope(

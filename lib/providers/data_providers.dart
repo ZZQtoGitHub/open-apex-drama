@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/local/watch_store.dart';
+import '../data/mappers.dart' show kDiscoverChannels;
 import '../data/repository/mock_repositories.dart';
 import '../data/repository/repositories.dart';
 import '../data/repository/sdk_repositories.dart';
@@ -80,12 +81,85 @@ final Provider<RankRepository> rankRepositoryProvider =
   }
 });
 
+/// 限制 family 无人监听时额外保留的状态；详情、分集与 SDK 缓存同量级。
+/// 关闭 link 不会刷新仍有监听的页面，也不会主动发出请求。
+enum _Window {
+  suggest(16, Duration(seconds: 30)),
+  search(8, Duration(minutes: 5)),
+  rank(16, Duration(minutes: 5)),
+  detail(40, Duration(minutes: 10)),
+  episodes(20, Duration(minutes: 10)),
+  feedPage(8, Duration(minutes: 5));
+
+  const _Window(this.limit, this.ttl);
+  final int limit;
+  final Duration ttl;
+}
+
+// 按 ProviderContainer 隔离，FIFO 只存释放回调，不另存一份结果。
+final _windows = Provider.family<Set<VoidCallback>, _Window>(
+  (Ref ref, _Window window) => <VoidCallback>{},
+);
+
+void _retain(Ref ref, _Window window) {
+  final Set<VoidCallback> entries = ref.read(_windows(window));
+  final link = ref.keepAlive();
+  late final Timer timer;
+  void release() {
+    timer.cancel();
+    entries.remove(release);
+    link.close();
+  }
+
+  timer = Timer(window.ttl, release);
+  entries.add(release);
+  ref.onDispose(() {
+    timer.cancel();
+    entries.remove(release);
+  });
+  if (entries.length > window.limit) {
+    final VoidCallback oldest = entries.first;
+    oldest.call();
+  }
+}
+
+/// 单次 read(...future) 也要等请求结束；仅成功的结果进入复用窗口。
+Future<T> _request<T>(
+  Ref ref,
+  _Window window,
+  Future<T> pending, {
+  bool Function(T)? keepIf,
+}) async {
+  final inFlight = ref.keepAlive();
+  try {
+    final T value = await pending;
+    if (ref.mounted && (keepIf == null || keepIf(value))) {
+      _retain(ref, window);
+    }
+    return value;
+  } finally {
+    if (ref.mounted) inFlight.close();
+  }
+}
+
+/// 记录按两个字段的值比较；重复切回同一榜时能命中原来的 family 实例。
+typedef RankPageKey = ({String contentId, String boardId});
+
 /// 榜单页（按 contentId/boardId 缓存不同 Tab）。
-final rankPageProvider = FutureProvider.family<RankPage, List<String>>(
-  (Ref ref, List<String> ids) {
-    return ref
-        .watch(rankRepositoryProvider)
-        .rankPage(contentId: ids[0], boardId: ids[1]);
+final rankPageProvider = FutureProvider.autoDispose.family<RankPage, RankPageKey>(
+  (Ref ref, RankPageKey ids) {
+    return _request(
+      ref,
+      _Window.rank,
+      ref.watch(rankRepositoryProvider).rankPage(
+        contentId: ids.contentId,
+        boardId: ids.boardId,
+      ),
+      // 回退到别的榜不应污染目标键；离开后再点仍可重试。
+      keepIf: (RankPage page) =>
+          (ids.contentId.isEmpty || page.contentId == ids.contentId) &&
+          (ids.boardId.isEmpty || page.boardId == ids.boardId),
+    );
   },
 );
 
@@ -95,15 +169,36 @@ final searchHomeProvider = FutureProvider<SearchHome>((Ref ref) {
 });
 
 /// 搜索联想词（输入变化时 debounce 后调用）。
-final suggestProvider =
-    FutureProvider.family<List<String>, String>((Ref ref, String prefix) {
-  return ref.watch(catalogRepositoryProvider).suggest(prefix);
+final suggestProvider = FutureProvider.autoDispose.family<List<String>, String>((
+  Ref ref,
+  String prefix,
+) {
+  return _request(
+    ref,
+    _Window.suggest,
+    ref.watch(catalogRepositoryProvider).suggest(prefix),
+  );
 });
 
-/// 搜索结果。
+/// 搜索首屏。每次构建独立发出预览和最终页，旧词或旧数据源不能覆盖新结果。
 final searchResultProvider =
-    FutureProvider.family<SearchPage, String>((Ref ref, String query) {
-  return ref.watch(catalogRepositoryProvider).searchPage(query);
+    StreamProvider.autoDispose.family<SearchPage, String>((Ref ref, String query) {
+  final CatalogRepository repo = ref.watch(catalogRepositoryProvider);
+  if (repo is! SdkCatalogRepository) {
+    return _request(ref, _Window.search, repo.searchPage(query)).asStream();
+  }
+  final pages = StreamController<SearchPage>();
+  final Future<SearchPage> result = _request(
+    ref,
+    _Window.search,
+    repo.searchPage(query, onPreview: pages.add),
+  );
+  unawaited(
+    result
+        .then<void>(pages.add, onError: pages.addError)
+        .whenComplete(pages.close),
+  );
+  return pages.stream.distinct();
 });
 
 /// Riverpod 3 默认对失败的 provider 指数退避自动重试。目录类接口已有手动
@@ -159,21 +254,24 @@ Duration? _shortEpisodeRetry(int retryCount, Object error) =>
     retryCount < 2 ? const Duration(milliseconds: 600) : null;
 
 /// 某部短剧的分集列表（mock id 由 mock 仓库处理，真实 id 走 SDK）。
-final episodesProvider =
-    FutureProvider.family<List<EpisodeInfo>, String>((Ref ref, String seriesId) {
-  return ref.watch(playbackRepositoryProvider).episodes(seriesId);
-}, retry: _shortEpisodeRetry);
+final episodesProvider = FutureProvider.autoDispose.family<List<EpisodeInfo>, String>(
+  (Ref ref, String seriesId) => _request(
+    ref,
+    _Window.episodes,
+    ref.watch(playbackRepositoryProvider).episodes(seriesId),
+    keepIf: (List<EpisodeInfo> items) => items.isNotEmpty,
+  ),
+  retry: _shortEpisodeRetry,
+);
 
 /// 详情页聚合（完整数据 + 多季 + 相关推荐）。
-final seriesDetailProvider =
-    FutureProvider.family<SeriesDetailData, String>((Ref ref, String seriesId) {
-  // 详情页进出频繁，保留状态避免每次重建都闪一次骨架屏；
-  // 网络数据本身在仓库层还有 10 分钟 TTL 缓存。保留同样时长后自动释放。
-  final link = ref.keepAlive();
-  final Timer timer = Timer(const Duration(minutes: 10), link.close);
-  ref.onDispose(timer.cancel);
-  return ref.watch(catalogRepositoryProvider).seriesDetail(seriesId);
-});
+final seriesDetailProvider = FutureProvider.autoDispose.family<SeriesDetailData, String>(
+  (Ref ref, String seriesId) => _request(
+    ref,
+    _Window.detail,
+    ref.watch(catalogRepositoryProvider).seriesDetail(seriesId),
+  ),
+);
 
 /// 上新日历（date 为 YYYYMMDD，空取今日）。
 final newReleasesProvider = FutureProvider.family<List<Drama>, String>(
@@ -231,40 +329,55 @@ class HomeFeed {
   final String fallbackReason;
 }
 
-final homeFeedProvider = FutureProvider.family<HomeFeed, HomeFeedKey>(
-  (Ref ref, HomeFeedKey key) async {
+final homeFeedProvider = FutureProvider.autoDispose.family<HomeFeed, HomeFeedKey>(
+  (Ref ref, HomeFeedKey key) {
     final CatalogRepository repo = ref.watch(catalogRepositoryProvider);
-    if (repo is MockCatalogRepository) {
-      return _toFeed(
-        await repo.discoverFeed(key.channelLabel, cursor: key.cursor),
-      );
+    // 四个固定频道的首页保活；「推荐」还与刷剧页共享，不能切 Tab 就重载。
+    if (key.cursor.isEmpty && kDiscoverChannels.containsKey(key.channelLabel)) {
+      ref.keepAlive();
+      return _loadFeed(repo, key);
     }
-    try {
-      final DramaPage page = await repo.discoverFeed(
-        key.channelLabel,
-        cursor: key.cursor,
-      );
-      if (page.items.isNotEmpty) {
-        return _toFeed(page);
-      }
-      // 服务端应答正常但列表为空也可能与门禁有关，一并留痕。
-      return await _fallback(
-        key.channelLabel,
-        '该频道暂时没有内容',
-        kind: NetErrorKind.empty,
-      );
-    } on ApiException catch (error) {
-      return await _fallback(
-        key.channelLabel,
-        error.userMessage,
-        kind: netErrorKindFromApiCode(error.code),
-      );
-    } on UnsupportedError {
-      // 频道未接入是配置问题而非网络错误，不进日志。
-      return await _fallback(key.channelLabel, '该频道暂未接入真实数据');
-    }
+    return _request(
+      ref,
+      _Window.feedPage,
+      _loadFeed(repo, key),
+      // 刷剧页拒收降级翻页；不能让下次同游标重试继续命中演示页。
+      keepIf: (HomeFeed feed) => !feed.isFallback,
+    );
   },
 );
+
+Future<HomeFeed> _loadFeed(CatalogRepository repo, HomeFeedKey key) async {
+  if (repo is MockCatalogRepository) {
+    return _toFeed(
+      await repo.discoverFeed(key.channelLabel, cursor: key.cursor),
+    );
+  }
+  try {
+    final DramaPage page = await repo.discoverFeed(
+      key.channelLabel,
+      cursor: key.cursor,
+    );
+    if (page.items.isNotEmpty) {
+      return _toFeed(page);
+    }
+    // 服务端应答正常但列表为空也可能与门禁有关，一并留痕。
+    return await _fallback(
+      key.channelLabel,
+      '该频道暂时没有内容',
+      kind: NetErrorKind.empty,
+    );
+  } on ApiException catch (error) {
+    return await _fallback(
+      key.channelLabel,
+      error.userMessage,
+      kind: netErrorKindFromApiCode(error.code),
+    );
+  } on UnsupportedError {
+    // 频道未接入是配置问题而非网络错误，不进日志。
+    return await _fallback(key.channelLabel, '该频道暂未接入真实数据');
+  }
+}
 
 HomeFeed _toFeed(DramaPage page) => HomeFeed(
   items: page.items,

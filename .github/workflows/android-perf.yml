@@ -1,0 +1,85 @@
+name: Android performance coexist ARM64
+
+on:
+  push:
+    branches: ['perf/android-mobile']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.47.9'
+
+jobs:
+  android-perf:
+    if: github.repository == 'ZZQtoGitHub/open-apex-drama'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Resolve dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test --concurrency=2
+
+      - name: Test coexist update guard
+        run: flutter test --dart-define=APEX_COEXIST=true test/update_coexist_test.dart
+
+      - name: Configure isolated test build
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('android/gradle.properties')
+          lines = [line for line in p.read_text().splitlines()
+                   if not line.startswith(('org.gradle.jvmargs=', 'org.gradle.workers.max='))]
+          lines += ['org.gradle.jvmargs=-Xmx3G -XX:MaxMetaspaceSize=1G -XX:ReservedCodeCacheSize=256m',
+                    'org.gradle.workers.max=2']
+          p.write_text('\n'.join(lines) + '\n')
+          assert not Path('android/key.properties').exists(), 'Do not use a production signing key'
+          PY
+
+      - name: Build ARM64 coexist APK (release mode, test signed)
+        env:
+          ORG_GRADLE_PROJECT_apexCoexist: 'true'
+        run: >-
+          flutter build apk --release --target-platform android-arm64
+          --split-per-abi --dart-define=APEX_COEXIST=true
+
+      - name: Verify and stage APK
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          python3 tool/verify_android_perf_apk.py \
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
+            --output out --commit "$SOURCE_COMMIT"
+          cat out/build-info.json >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ApexDrama-perf-arm64-v8a-${{ github.sha }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30

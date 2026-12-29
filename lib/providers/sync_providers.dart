@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:http/http.dart' as http;
 
 import '../data/local/watch_store.dart';
 import '../services/net_diagnostics.dart';
@@ -170,11 +171,14 @@ class WebDavSyncController extends AsyncNotifier<WebDavSyncState> {
     _running = true;
     _emit(phase: SyncPhase.syncing, message: '正在同步…', messageIsError: false);
     try {
-      final WatchSyncService service = WatchSyncService(
-        config: settings.config,
-        strategy: settings.strategy,
+      final WatchSyncResult result = await _withClient<WatchSyncResult>(
+        settings.config,
+        (WebDavClient client) => WatchSyncService(
+          config: settings.config,
+          strategy: settings.strategy,
+          client: client,
+        ).sync(store),
       );
-      final WatchSyncResult result = await service.sync(store);
       _settings = (_settings ?? settings).copyWith(
         lastSyncAt: DateTime.now(),
         lastSyncOk: true,
@@ -212,7 +216,23 @@ class WebDavSyncController extends AsyncNotifier<WebDavSyncState> {
     if (!isSupported) {
       throw const WebDavException(unavailableMessage);
     }
-    await WatchSyncService(config: config).testConnection();
+    await _withClient<void>(
+      config,
+      (WebDavClient client) => client.testConnection(),
+    );
+  }
+
+  /// 每次操作独占连接池，冲突重试仍复用；结束（包括超时）再统一关闭。
+  static Future<T> _withClient<T>(
+    WebDavConfig config,
+    Future<T> Function(WebDavClient client) run,
+  ) async {
+    final http.Client client = http.Client();
+    try {
+      return await run(WebDavClient(config: config, client: client));
+    } finally {
+      client.close();
+    }
   }
 
   String _fail(WebDavSyncSettings settings, String message, [Object? error]) {

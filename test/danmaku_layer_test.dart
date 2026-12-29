@@ -215,6 +215,46 @@ void main() {
     expect(caughtUp, greaterThanOrEqualTo(const Duration(milliseconds: 580)));
   });
 
+  testWidgets('位置补间完成后保持连续时钟，不丢失补间窗口', (
+    WidgetTester tester,
+  ) async {
+    final ValueNotifier<Duration> position = ValueNotifier<Duration>(
+      Duration.zero,
+    );
+    final ValueNotifier<bool> playing = ValueNotifier<bool>(true);
+    addTearDown(position.dispose);
+    addTearDown(playing.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DanmakuLayer(
+            cues: const <DanmakuCue>[DanmakuCue(text: '连续', offsetMs: 0)],
+            position: position,
+            playing: playing,
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    final dynamic state = tester.state(find.byType(DanmakuLayer));
+    final Duration beforeCorrection = state.clockForTest as Duration;
+
+    // 位置流回报一个落后约 200ms 的位置，触发 300ms 线性补间。
+    position.value = const Duration(milliseconds: 300);
+    await tester.pump(const Duration(milliseconds: 300));
+    final Duration atCompletion = state.clockForTest as Duration;
+    await tester.pump(const Duration(milliseconds: 16));
+    final Duration afterCompletion = state.clockForTest as Duration;
+
+    expect(beforeCorrection, greaterThan(const Duration(milliseconds: 400)));
+    // 修正完成后的下一帧只能继续前进，不能退回到 correction target 附近。
+    expect(
+      afterCompletion,
+      greaterThanOrEqualTo(atCompletion - const Duration(milliseconds: 50)),
+    );
+  });
+
   testWidgets('同一时刻的弹幕不会强行叠轨，超出轨道数直接丢弃', (WidgetTester tester) async {
     final ValueNotifier<Duration> position = ValueNotifier<Duration>(
       Duration.zero,

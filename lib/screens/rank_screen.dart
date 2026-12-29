@@ -26,10 +26,8 @@ class RankScreen extends ConsumerStatefulWidget {
 }
 
 class _RankScreenState extends ConsumerState<RankScreen> {
-  /// 默认请求：[contentId, boardId] 均传空串，由服务端选默认分类与榜单。
-  static const List<String> _initialIds = <String>['', ''];
-
-  List<String> _ids = _initialIds;
+  /// 两个 ID 均传空串，由服务端选默认分类与榜单。
+  RankPageKey _ids = (contentId: '', boardId: '');
 
   /// 最近一次拿到的 Tab 菜单：切分类重新加载时保持 Tab 条不闪空。
   List<RankTab> _tabs = const <RankTab>[];
@@ -43,21 +41,25 @@ class _RankScreenState extends ConsumerState<RankScreen> {
   AsyncValue<RankPage> get _pageAsync => ref.watch(rankPageProvider(_ids));
 
   void _onContentSelected(String contentId, String visibleContentId) {
-    final bool sameDefaultRequest = _ids[0] == contentId && _ids[1].isEmpty;
-    if (sameDefaultRequest &&
-        (contentId == visibleContentId ||
-            ref.read(rankPageProvider(_ids)).isLoading)) {
+    final RankPageKey next = (contentId: contentId, boardId: '');
+    if (next == _ids) {
+      // 服务端可能回退到其他分类；用户再点原分类时显式重取，不复用回退页。
+      if (contentId != visibleContentId &&
+          !ref.read(rankPageProvider(_ids)).isLoading) {
+        _retry();
+      }
       return;
     }
     // boardId 留空：让服务端返回该分类的默认榜单。
-    setState(() => _ids = <String>[contentId, '']);
+    setState(() => _ids = next);
   }
 
   void _onBoardSelected(String contentId, String boardId) {
-    if (_ids[0] == contentId && _ids[1] == boardId) {
+    final RankPageKey next = (contentId: contentId, boardId: boardId);
+    if (_ids == next) {
       return;
     }
-    setState(() => _ids = <String>[contentId, boardId]);
+    setState(() => _ids = next);
   }
 
   void _retry() {
@@ -84,7 +86,7 @@ class _RankScreenState extends ConsumerState<RankScreen> {
     final RankMenu menu = RankMenu.fromTabs(_tabs);
     final int contentIndex = menu.contentIndex(
       served: page?.contentId ?? '',
-      requested: _ids[0],
+      requested: _ids.contentId,
     );
     final RankContentGroup? group = menu.groupAt(contentIndex);
     final List<RankTab> boards = group?.boards ?? const <RankTab>[];
@@ -92,14 +94,14 @@ class _RankScreenState extends ConsumerState<RankScreen> {
     final int boardIndex = menu.boardIndex(
       contentIndex,
       served: page?.boardId ?? '',
-      requested: _ids[1],
+      requested: _ids.boardId,
       known: _knownBoards,
     );
     final bool awaitingDefaultBoard =
-        pageAsync.isLoading && page == null && _ids[1].isEmpty;
+        pageAsync.isLoading && page == null && _ids.boardId.isEmpty;
     final String pendingContent = visibleContentId;
-    final String pendingBoard = _ids[1].isNotEmpty || boards.isEmpty
-        ? _ids[1]
+    final String pendingBoard = _ids.boardId.isNotEmpty || boards.isEmpty
+        ? _ids.boardId
         : boards[boardIndex].boardId;
     // 加载期间沿用上次记住的榜类型；服务端不回 boardId 时按分类记。
     final bool actorSkeleton =
@@ -186,8 +188,8 @@ class _RankScreenState extends ConsumerState<RankScreen> {
     if (key.isNotEmpty) {
       _actorBoards[key] = actor;
     }
-    if (_ids[1].isNotEmpty) {
-      _actorBoards[_ids[1]] = actor;
+    if (_ids.boardId.isNotEmpty) {
+      _actorBoards[_ids.boardId] = actor;
     }
   }
 

@@ -256,6 +256,9 @@ class WatchStore {
 
   final SharedPreferences? _prefs;
   List<WatchSnapshot> _history;
+  // 初始数据（包括旧版或测试播种）未必有序，首次写入仍要完整排序。
+  bool _historySorted = false;
+  String? _encodedHistoryTail;
   List<WatchSnapshot> _favorites;
   final Map<String, int> _deletedHistory;
   final Map<String, int> _deletedFavorites;
@@ -332,18 +335,24 @@ class WatchStore {
     final int index = _history.indexWhere(
       (WatchSnapshot e) => e.seriesId == entry.seriesId,
     );
+    // 同剧连续写进度时命中表头。合并只会保留或增大 lastWatchAt，
+    // 表头依然最新，其余（不可变）条目的内容和次序都没有改变。
+    final bool headOnly = index == 0 && _historySorted;
     if (index < 0) {
       _history.add(entry);
     } else {
       _history[index] = mergeWatchSnapshot(entry, _history[index]);
     }
-    _sortByTime(_history);
-    if (_history.length > historyLimit) {
-      _history.removeRange(historyLimit, _history.length);
+    if (!headOnly) {
+      _sortByTime(_history);
+      _historySorted = true;
+      if (_history.length > historyLimit) {
+        _history.removeRange(historyLimit, _history.length);
+      }
     }
     // 重新观看 = 复活该条记录，旧墓碑作废。
     final bool revived = _deletedHistory.remove(entry.seriesId) != null;
-    await _saveHistory();
+    await _saveHistory(headOnly: headOnly);
     if (revived) {
       await _saveTombstones();
     }
@@ -436,6 +445,7 @@ class WatchStore {
     _history = List<WatchSnapshot>.of(history);
     _favorites = List<WatchSnapshot>.of(favorites);
     _sortByTime(_history);
+    _historySorted = true;
     _sortByTime(_favorites);
     if (_history.length > historyLimit) {
       _history.removeRange(historyLimit, _history.length);
@@ -461,12 +471,23 @@ class WatchStore {
     );
   }
 
-  Future<void> _saveHistory() async {
+  Future<void> _saveHistory({bool headOnly = false}) async {
+    // 非表头更新、删除、清空与同步替换统一使尾部失效，在任何 await 之前完成。
+    if (!headOnly) _encodedHistoryTail = null;
     final SharedPreferences? prefs = _prefs;
     if (prefs == null) {
       return;
     }
-    await prefs.setString(historyKey, encodeEntries(_history));
+    if (!headOnly || _history.length < 2) {
+      await prefs.setString(historyKey, encodeEntries(_history));
+      return;
+    }
+    // 仅缓存一段最多 99 条的 JSON，去掉尾部数组左括号、保留右括号。
+    // 所有字段仍由 jsonEncode 转义，写入及等待的仍是完整 v1 数组。
+    final String tail = _encodedHistoryTail ??=
+        encodeEntries(_history.sublist(1)).substring(1);
+    final String first = jsonEncode(_history.first.toJson());
+    await prefs.setString(historyKey, '[$first,$tail');
   }
 
   Future<void> _saveFavorites() async {

@@ -12,6 +12,8 @@ plugins {
 // CI 从 Secrets 还原 keystore 后生成该文件；本地由开发者自行放置。
 val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
+// 独立性能测试包；默认关闭，不改变正式包的标识和签名策略。
+val apexCoexist = providers.gradleProperty("apexCoexist").orNull == "true"
 if (keystorePropertiesFile.exists()) {
     // 必须按 UTF-8 读：keystore 路径可能含中文，Properties 默认 ISO-8859-1 会乱码。
     keystoreProperties.load(
@@ -31,7 +33,8 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.apex.apexduanju"
+        applicationId = if (apexCoexist) "com.apex.apexduanju.perf" else "com.apex.apexduanju"
+        manifestPlaceholders["apexAppLabel"] = if (apexCoexist) "ApexDrama 性能版" else "ApexDrama"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion

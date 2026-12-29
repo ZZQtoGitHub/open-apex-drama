@@ -190,14 +190,13 @@ class UpdateMirrorProbe {
       final HttpClientResponse response = await request.close().timeout(
         _probeTimeout,
       );
+      // 失败响应不参与测速，直接由 finally 关闭独占连接，避免卡住后续镜像。
       if (response.statusCode != HttpStatus.ok &&
           response.statusCode != HttpStatus.partialContent) {
-        await response.drain<void>().catchError((Object _) => response);
         return MirrorProbeResult.failed(id);
       }
       final String? mime = response.headers.contentType?.mimeType;
       if (mime == 'text/html') {
-        await response.drain<void>().catchError((Object _) => response);
         return MirrorProbeResult.failed(id);
       }
       final Duration ttfb = stopwatch.elapsed;

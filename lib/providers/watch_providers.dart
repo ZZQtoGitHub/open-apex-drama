@@ -102,9 +102,10 @@ final Provider<List<WatchSnapshot>> continueWatchingProvider =
       );
     });
 
-/// 某部剧是否已收藏（详情页收藏态图标用）。
+/// 某部剧是否已收藏（详情页收藏态图标用）。纯内存派生值，无监听即可回收，
+/// 否则每次收藏变化还会为已离开的剧逐一扫描收藏列表。
 /// family 的具体类型（ProviderFamily）未从 flutter_riverpod 主出口导出，依赖推断。
-final isFavoriteProvider = Provider.family<bool, String>((
+final isFavoriteProvider = Provider.autoDispose.family<bool, String>((
   Ref ref,
   String seriesId,
 ) {

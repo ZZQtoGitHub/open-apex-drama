@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'dart:ui' show Color;
@@ -80,7 +81,7 @@ class DownloadManager {
   final Map<String, ValueNotifier<double>> _progress =
       <String, ValueNotifier<double>>{};
   final Map<String, DownloadTask> _tasks = <String, DownloadTask>{};
-  final List<String> _pendingOrder = <String>[];
+  final Queue<String> _pendingOrder = Queue<String>();
 
   /// 从入队直到任务真正结束（含取消后的收尾）都算占用：防止取消后
   /// 旧任务还在收尾时重入队，两个任务写同一个 `.part`。
@@ -90,6 +91,7 @@ class DownloadManager {
   /// 回来都要查它，取址/写 meta 阶段的取消靠它生效。
   final Set<String> _cancelledIds = <String>{};
   int _running = 0;
+  bool _pumping = false;
   static const int _maxConcurrent = 2;
 
   ValueNotifier<double> progressOf(String episodeId) =>
@@ -98,20 +100,25 @@ class DownloadManager {
   /// 占用中（排队 / 下载中 / 取消收尾中）都不可重入队。
   bool isQueuedOrRunning(String episodeId) => _activeIds.contains(episodeId);
 
-  void enqueue(Drama drama, EpisodeInfo episode) {
-    if (isQueuedOrRunning(episode.id)) {
-      return;
+  /// 删除/下载结束时页面可能已经退出，索引仍要随应用级管理器刷新。
+  void refreshStore() {
+    if (_ref.mounted) {
+      _ref.invalidate(downloadStoreProvider);
     }
-    // 同一集的旧条目（上次失败的残留）先清掉，避免列表出现重复行。
-    queue.value = <DownloadQueueItem>[
-      for (final DownloadQueueItem item in queue.value)
-        if (item.episodeId != episode.id) item,
-    ];
-    _activeIds.add(episode.id);
-    _progress[episode.id]?.value = 0;
-    queue.value = <DownloadQueueItem>[
-      ...queue.value,
-      DownloadQueueItem(
+  }
+
+  void enqueue(Drama drama, EpisodeInfo episode) {
+    enqueueAll(drama, <EpisodeInfo>[episode]);
+  }
+
+  /// 按勾选顺序入队，一次去掉旧失败条目并发布新队列，避免逐集复制整个列表。
+  void enqueueAll(Drama drama, Iterable<EpisodeInfo> episodes) {
+    final Map<String, DownloadQueueItem> added = <String, DownloadQueueItem>{};
+    for (final EpisodeInfo episode in episodes) {
+      if (_activeIds.contains(episode.id) || added.containsKey(episode.id)) {
+        continue;
+      }
+      added[episode.id] = DownloadQueueItem(
         episodeId: episode.id,
         dramaId: episode.seriesId,
         dramaTitle: drama.title,
@@ -119,41 +126,55 @@ class DownloadManager {
         coverSeed: <int>[
           for (final Color color in drama.coverColors) color.toARGB32(),
         ],
-      ),
+      );
+    }
+    if (added.isEmpty) {
+      return;
+    }
+    _activeIds.addAll(added.keys);
+    _pendingOrder.addAll(added.keys);
+    queue.value = <DownloadQueueItem>[
+      for (final DownloadQueueItem item in queue.value)
+        if (!added.containsKey(item.episodeId)) item,
+      ...added.values,
     ];
-    _pendingOrder.add(episode.id);
     _pump();
   }
 
   void cancel(String episodeId) {
-    _cancelledIds.add(episodeId);
-    _tasks[episodeId]?.cancel();
-    _pendingOrder.remove(episodeId);
-    queue.value = <DownloadQueueItem>[
-      for (final DownloadQueueItem item in queue.value)
-        if (item.episodeId != episodeId) item,
-    ];
+    if (_pendingOrder.remove(episodeId)) {
+      // 还没开跑，不会经过 _run 的 finally，必须在这里释放占用。
+      _activeIds.remove(episodeId);
+    } else if (_activeIds.contains(episodeId)) {
+      // 取址 / 写 meta / 写文件期间仍保留占用，收尾前不可重入队。
+      _cancelledIds.add(episodeId);
+      _tasks[episodeId]?.cancel();
+    }
     _progress.remove(episodeId);
-    // `_activeIds` 不在这里移除：等 `_run` 退出时统一收，保证收尾期间
-    // 不会重入队写出第二个 `.part`。
+    _removeFromQueue(episodeId);
   }
 
   void _pump() {
-    while (_running < _maxConcurrent && _pendingOrder.isNotEmpty) {
-      final String episodeId = _pendingOrder.removeAt(0);
-      if (_cancelledIds.remove(episodeId)) {
-        _activeIds.remove(episodeId);
-        continue;
+    // running 通知可能重入；非法编号也可能在首次 await 前同步失败并再次调用 _pump。
+    if (_pumping) {
+      return;
+    }
+    _pumping = true;
+    try {
+      while (_running < _maxConcurrent && _pendingOrder.isNotEmpty) {
+        final String episodeId = _pendingOrder.removeFirst();
+        final DownloadQueueItem? item = queue.value
+            .where((DownloadQueueItem it) => it.episodeId == episodeId)
+            .firstOrNull;
+        if (item == null) {
+          _activeIds.remove(episodeId);
+          continue;
+        }
+        _update(item.copyWith(status: DownloadQueueStatus.running));
+        unawaited(_run(item));
       }
-      final DownloadQueueItem? item = queue.value
-          .where((DownloadQueueItem it) => it.episodeId == episodeId)
-          .firstOrNull;
-      if (item == null) {
-        _activeIds.remove(episodeId);
-        continue;
-      }
-      _update(item.copyWith(status: DownloadQueueStatus.running));
-      unawaited(_run(item));
+    } finally {
+      _pumping = false;
     }
   }
 
@@ -161,13 +182,16 @@ class DownloadManager {
     _running++;
     final String id = item.episodeId;
     try {
+      if (_cancelledIds.contains(id)) {
+        return;
+      }
       // 编号来自远端接口，会直接拼进磁盘路径：不合规就地失败，不取址。
       if (!DownloadIds.isSafeId(item.dramaId) || !DownloadIds.isSafeId(id)) {
         throw DownloadUnsupported('这一集的编号异常，暂不支持下载');
       }
       final PlaybackRepository repo = _ref.read(playbackRepositoryProvider);
       final PlaybackBundle bundle = await repo.resolveForPlayback(id);
-      if (_cancelledIds.remove(id)) {
+      if (_cancelledIds.contains(id)) {
         return;
       }
       final DownloadMedia? media = downloadMediaFor(bundle);
@@ -175,7 +199,7 @@ class DownloadManager {
         throw DownloadUnsupported(downloadUnsupportedReason(bundle));
       }
       final String root = await DownloadPaths.resolveRoot();
-      if (_cancelledIds.remove(id)) {
+      if (_cancelledIds.contains(id)) {
         return;
       }
       await DownloadStore.writeMeta(
@@ -186,7 +210,7 @@ class DownloadManager {
         episodeId: id,
         episodeNumber: item.episodeNumber,
       );
-      if (_cancelledIds.remove(id)) {
+      if (_cancelledIds.contains(id)) {
         return;
       }
       final DownloadTask task = DownloadTask(
@@ -199,22 +223,41 @@ class DownloadManager {
       _tasks[id] = task;
       try {
         final ValueNotifier<double> progress = progressOf(id);
+        final Stopwatch clock = Stopwatch()..start();
         await task.run(
-          onProgress: (DownloadProgress p) => progress.value = p.fraction,
+          onProgress: (DownloadProgress p) {
+            // 只对 UI 采样：首个正进度和完成立即转发，未知总长沿用不定进度。
+            if (p.total <= 0 || p.bytes <= 0 || _cancelledIds.contains(id)) {
+              return;
+            }
+            if (progress.value == 0 ||
+                p.bytes >= p.total ||
+                clock.elapsedMilliseconds >= 100) {
+              clock.reset();
+              progress.value = p.fraction;
+            }
+          },
         );
+        // 无 Content-Range 的流在成功落盘前一直显示不定进度。
+        if (!_cancelledIds.contains(id)) {
+          progress.value = 1;
+        }
       } finally {
         _tasks.remove(id);
       }
       // 完成：条目移出「下载中」列表（进度见下载页已下载 tab）。
       _removeFromQueue(id);
-      _ref.invalidate(downloadStoreProvider);
+      refreshStore();
     } on DownloadCancelled {
       return;
     } catch (error) {
-      _update(
-        item.copyWith(status: DownloadQueueStatus.failed, error: '$error'),
-      );
+      if (!_cancelledIds.contains(id)) {
+        _update(
+          item.copyWith(status: DownloadQueueStatus.failed, error: '$error'),
+        );
+      }
     } finally {
+      _progress.remove(id);
       _activeIds.remove(id);
       _cancelledIds.remove(id);
       _running--;

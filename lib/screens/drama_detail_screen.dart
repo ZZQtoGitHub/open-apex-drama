@@ -842,7 +842,7 @@ class _EpisodeSectionState extends State<_EpisodeSection> {
     }
     final DownloadManager manager =
         ProviderScope.containerOf(context).read(downloadManagerProvider);
-    int queued = 0;
+    final List<EpisodeInfo> selected = <EpisodeInfo>[];
     for (final int number in _downloadSelected) {
       if (number - 1 >= episodes.length) {
         continue;
@@ -851,9 +851,10 @@ class _EpisodeSectionState extends State<_EpisodeSection> {
       if (!episode.playable) {
         continue;
       }
-      manager.enqueue(widget.drama, episode);
-      queued++;
+      selected.add(episode);
     }
+    manager.enqueueAll(widget.drama, selected);
+    final int queued = selected.length;
     setState(() {
       _downloadSelectMode = false;
       _downloadSelected.clear();

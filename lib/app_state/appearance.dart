@@ -9,13 +9,18 @@ const String _kAppearanceKey = 'appearance.mode';
 
 /// 启动时恢复上次的设置（在 runApp 前调用）。
 Future<void> loadAppearance() async {
-  final SharedPreferences prefs = await SharedPreferences.getInstance();
-  final String stored = prefs.getString(_kAppearanceKey) ?? '';
-  appearanceMode.value = switch (stored) {
-    'light' => ThemeMode.light,
-    'dark' => ThemeMode.dark,
-    _ => ThemeMode.system,
-  };
+  try {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    final String stored = prefs.getString(_kAppearanceKey) ?? '';
+    appearanceMode.value = switch (stored) {
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+  } catch (_) {
+    // SharedPreferences 不可用时沿用系统主题，不能阻断 runApp。
+    appearanceMode.value = ThemeMode.system;
+  }
 }
 
 /// 保存外观设置；写入 [mode] 同时同步到 notifier。

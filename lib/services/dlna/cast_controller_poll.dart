@@ -216,6 +216,9 @@ extension on CastController {
       _fail(StateError(_proxy.lastError!));
       return;
     }
+    // ended 不查询设备；resume / 切集会在重新起播成功后启动新一轮轮询。
+    _pollTimer?.cancel();
+    _pollTimer = null;
     _phase = CastPhase.ended;
   }
 

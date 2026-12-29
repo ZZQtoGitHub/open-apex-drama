@@ -111,10 +111,16 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
 
   final PageController _controller = PageController();
   List<Drama> _feed = mockDramas;
+  /// IDs already present in [_feed]. Keep this alongside the list so paging
+  /// does not scan every loaded drama on each request.
+  Set<String> _feedIds = mockDramas.map((Drama drama) => drama.id).toSet();
   String _cursor = '';
   bool _hasMore = false;
   bool _initialized = false;
   bool _loadingMore = false;
+  /// Invalidated whenever the first page is replaced (shuffle / provider
+  /// refresh), so an old page response cannot append to a new feed batch.
+  int _feedGeneration = 0;
   _FeedMedia? _current;
   _FeedMedia? _next;
   int _index = 0;
@@ -263,6 +269,31 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     unawaited(_retire(_next));
     _controller.dispose();
     super.dispose();
+  }
+
+  void _pruneActionNodes(int center) {
+    final Set<int> keep = <int>{center};
+    if (center > 0) keep.add(center - 1);
+    if (center + 1 < _feed.length) keep.add(center + 1);
+    final List<int> stale = _actionNodes.keys
+        .where((int page) => !keep.contains(page))
+        .toList(growable: false);
+    for (final int page in stale) {
+      final FocusNode? node = _actionNodes.remove(page);
+      if (node == null) continue;
+      // requestFocus is frame-scheduled; explicitly detach a stale focused
+      // node before disposal so a rapid page change never disposes the active
+      // focus target while it is still in the focus tree.
+      if (node.hasFocus) {
+        node.unfocus(disposition: UnfocusDisposition.scope);
+      }
+      node.dispose();
+    }
+  }
+
+  void _replaceFeed(List<Drama> feed) {
+    _feed = feed;
+    _feedIds = feed.map((Drama drama) => drama.id).toSet();
   }
 
   /// 滚轮一格（约 100 像素）即切一部；触控板小增量会先累计再触发。
@@ -435,6 +466,9 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     if (mounted) {
       setState(() {});
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _pruneActionNodes(_index);
+    });
   }
 
   @override
@@ -572,7 +606,10 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     // 用户完全可能已经切到别的剧 / 切走 Tab，作废与释放由这里统一负责。
     _pending = media;
     final bool ok = await _openMedia(media);
-    _pending = null;
+    // A newer page may already have registered its own pending media while
+    // this open was finishing; never clear that newer request's cancellation
+    // handle from an older await continuation.
+    if (identical(_pending, media)) _pending = null;
     if (!mounted || token != _loadToken || !widget.active) {
       // 只清理**自己这一轮**：新一轮可能已经把 _current 换成它自己的 media，
       // 无脑置空会把那次播放的 controller 摘掉，界面上就会重新触发加载，
@@ -684,18 +721,28 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     if (_loadingMore || !_hasMore || _cursor.isEmpty) {
       return;
     }
+    final int generation = _feedGeneration;
+    final String requestCursor = _cursor;
     _loadingMore = true;
     try {
       final HomeFeed next = await ref.read(
-        homeFeedProvider(HomeFeedKey('推荐', _cursor)).future,
+        homeFeedProvider(HomeFeedKey('推荐', requestCursor)).future,
       );
-      if (!mounted) {
+      if (!mounted ||
+          generation != _feedGeneration ||
+          requestCursor != _cursor) {
         return;
       }
-      final Set<String> known = _feed.map((Drama d) => d.id).toSet();
-      final List<Drama> more = next.items
-          .where((Drama d) => !known.contains(d.id))
-          .toList(growable: false);
+      // A fallback page is a failed request, not a valid continuation. Do not
+      // mix demo items into an already-real feed; keep the cursor so a later
+      // swipe can retry the same page.
+      if (next.isFallback) return;
+      final List<Drama> more = <Drama>[];
+      for (final Drama drama in next.items) {
+        // Add as we inspect instead of rebuilding a Set from the whole feed.
+        // This also removes duplicate IDs returned within one page.
+        if (_feedIds.add(drama.id)) more.add(drama);
+      }
       if (more.isEmpty && next.cursor == _cursor) {
         _hasMore = false;
         return;
@@ -708,7 +755,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     } catch (_) {
       // 下一页失败不影响已加载内容，继续滑动可再次触发。
     } finally {
-      _loadingMore = false;
+      if (generation == _feedGeneration) _loadingMore = false;
     }
   }
 
@@ -868,7 +915,21 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     }
     // 翻页后把焦点交给当前这一页的「看全集」，遥控器的「确定」才会落在
     // 正在播的这部剧上（否则一直指向最初的页面）。
-    _actionNodes[index]?.requestFocus();
+    final FocusNode actionNode = _actionNodes.putIfAbsent(
+      index,
+      () => FocusNode(),
+    );
+    actionNode.requestFocus();
+    // PageView only needs the current page and its immediate neighbours for
+    // keyboard / remote focus. Dispose older nodes after the page settles so
+    // long touch swipes do not retain one FocusNode per visited page.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      // The target page may only attach its FocusNode during this frame;
+      // request again after PageView has built it.
+      _actionNodes[_index]?.requestFocus();
+      _pruneActionNodes(_index);
+    });
     if (index >= 0 && index < _feed.length) {
       // 记住停在哪一部，下次进这条流从它的下一部接着往下刷。
       unawaited(saveFeedLastSeriesId(_feed[index].id));
@@ -1016,6 +1077,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     // 用户主动换一批：定时关闭留下的静默到此为止。
     _sleepTimerStopped = false;
     _loadToken++;
+    _feedGeneration++;
     _loading = false;
     final _FeedMedia? oldCurrent = _current;
     final _FeedMedia? oldNext = _next;
@@ -1023,7 +1085,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     _next = null;
     _failed.clear();
     _initialized = false;
-    _feed = mockDramas;
+    _replaceFeed(mockDramas);
     _cursor = '';
     _hasMore = false;
     _loadingMore = false;
@@ -1038,6 +1100,9 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     if (mounted) {
       setState(() {});
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _pruneActionNodes(_index);
+    });
   }
 
   @override
@@ -1050,6 +1115,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       final List<Drama>? after = next.value?.items;
       if (before != after) {
         _loadToken++;
+        _feedGeneration++;
         _loading = false;
         final _FeedMedia? oldCurrent = _current;
         final _FeedMedia? oldNext = _next;
@@ -1057,13 +1123,21 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
         _next = null;
         _failed.clear();
         _initialized = false;
-        _feed = mockDramas;
+        _replaceFeed(mockDramas);
+        _index = 0;
         _cursor = '';
         _hasMore = false;
         _loadingMore = false;
         _prefetchedExtraPage = false;
         unawaited(_retire(oldCurrent));
         unawaited(_retire(oldNext));
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          if (_controller.hasClients && (_controller.page?.round() ?? 0) != 0) {
+            _controller.jumpToPage(0);
+          }
+          _pruneActionNodes(_index);
+        });
       }
     });
 
@@ -1073,7 +1147,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     final HomeFeed? first = feedAsync.value;
     if (!_initialized && first != null) {
       _initialized = true;
-      _feed = first.items.isEmpty ? mockDramas : _rotateFeed(first.items);
+      _replaceFeed(first.items.isEmpty ? mockDramas : _rotateFeed(first.items));
       _cursor = first.items.isEmpty ? '' : first.cursor;
       _hasMore = first.items.isEmpty ? false : first.hasMore;
     }

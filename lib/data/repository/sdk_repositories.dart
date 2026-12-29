@@ -11,6 +11,7 @@ import '../../models/search_results.dart';
 import '../../models/series_detail.dart';
 import '../../services/net_diagnostics.dart';
 import '../../services/runtime_config.dart';
+import '../local/resolve_log_queue.dart';
 import '../mappers.dart';
 import '../rank_mapper.dart';
 import '../recommend_rotation.dart';
@@ -105,11 +106,14 @@ class SdkCatalogRepository implements CatalogRepository {
 
 
 
+  /// 仅首屏 provider 传 [onPreview]：封面、类型和多季标记可用即展示，
+  /// 数字季数稍后补齐。分页、调试页及其他接口调用仍只拿最终结果。
   @override
   Future<SearchPage> searchPage(
     String query, {
     String cursor = '',
     int pageSize = 20,
+    void Function(SearchPage)? onPreview,
   }) {
     return _guard<SearchPage>(NetOp.search, (OpenhongguoClient client) async {
       final PagedResult<SeriesSummary> page = await client.search(
@@ -129,32 +133,64 @@ class SdkCatalogRepository implements CatalogRepository {
         client,
         dramas,
       );
-      await _primeSeasonCounts(client, dramas, details, query);
-      return SearchPage(
+      SearchPage buildPage([SearchPage? previous]) => SearchPage(
         items: <Drama>[
-          for (final SeriesSummary item in dramas)
-            dramaFromSummary(
-              item,
-              // 搜索摘要不带类型；批量详情里有 content_type，
-              // 电影 / 漫剧在结果页就能标对，不用等点进详情。
-              kind: kindForContentType(
-                details[item.id]?.series?.contentType.value ?? 0,
+          for (final (int index, SeriesSummary item) in dramas.indexed)
+            if (previous != null &&
+                previous.items[index].seasonCount ==
+                    _seasonCountFor(item.id, details[item.id]))
+              previous.items[index]
+            else
+              dramaFromSummary(
+                item,
+                // 搜索摘要不带类型；批量详情里有 content_type，
+                // 电影 / 漫剧在结果页就能标对，不用等点进详情。
+                kind: kindForContentType(
+                  details[item.id]?.series?.contentType.value ?? 0,
+                ),
+                coverUrl: details[item.id]?.series?.coverUrl,
+                seasonCount: _seasonCountFor(item.id, details[item.id]),
+                isMultiSeason:
+                    details[item.id]?.series?.isMultiSeason ?? false,
               ),
-              coverUrl: details[item.id]?.series?.coverUrl,
-              seasonCount: _seasonCountFor(item.id, details[item.id]),
-              isMultiSeason:
-                  details[item.id]?.series?.isMultiSeason ?? false,
-            ),
         ],
         cursor: page.cursor,
         hasMore: page.hasMore && page.cursor.isNotEmpty,
       );
+
+      final Map<String, String> candidates = _seasonCandidates(
+        dramas,
+        details,
+        query,
+      );
+      if (candidates.isEmpty) return buildPage();
+      SearchPage? preview;
+      if (onPreview != null) {
+        preview = buildPage();
+        onPreview(preview);
+      }
+      await Future.wait<void>(<Future<void>>[
+        for (final entry in candidates.entries)
+          _dedupe(
+            _seasonInFlight,
+            entry.key,
+            () => _probeSeasonCount(client, entry.value, entry.key),
+          ),
+      ]);
+      // 全部探测失败时沿用首屏实例，不为同样的卡片再发一次更新。
+      if (preview != null &&
+          !candidates.keys.any(_seasonCountCache.containsKey)) {
+        return preview;
+      }
+      return buildPage(preview);
     });
   }
 
   /// 季数按合集 id 缓存：同合集的不同季、重复搜索都只查一次。
-  /// 单季（0）同样写入，否则每次搜索都会对它重新探测。
+  /// 单季（1）同样写入；返回 0 只进入失败冷却。两张表分别限制容量。
+  static const int _seasonCacheLimit = 256;
   final Map<String, int> _seasonCountCache = <String, int>{};
+  final Map<String, Future<void>> _seasonInFlight = <String, Future<void>>{};
 
   /// 探测失败的合集与失败时间；冷却期内不再重试，过期后允许再探一次。
   final Map<String, DateTime> _seasonProbeFailedAt = <String, DateTime>{};
@@ -171,15 +207,15 @@ class SdkCatalogRepository implements CatalogRepository {
     OpenhongguoClient client,
     List<SeriesSummary> items,
   ) async {
-    final List<String> ids = <String>[
+    final Set<String> ids = <String>{
       for (final SeriesSummary item in items)
         if (item.id.isNotEmpty) item.id,
-    ];
+    };
     if (ids.isEmpty) {
       return const <String, SeriesDetail>{};
     }
     try {
-      final List<SeriesDetail> details = await client.getSeriesBatch(ids);
+      final List<SeriesDetail> details = await client.getSeriesBatch(ids.toList());
       return <String, SeriesDetail>{
         for (final SeriesDetail detail in details)
           if (detail.series != null && detail.series!.id.isNotEmpty)
@@ -190,28 +226,28 @@ class SdkCatalogRepository implements CatalogRepository {
     }
   }
 
-  /// 给「标题直接命中且确为多季」的结果补总季数，供卡片显示「共 N 季」。
-  /// 只探测前几部：同名的不同制作版本都会各自给出季数。
-  Future<void> _primeSeasonCounts(
-    OpenhongguoClient client,
+  /// 每个合集只选首个标题命中的系列；不同制作版本仍可各自补季数。
+  Map<String, String> _seasonCandidates(
     List<SeriesSummary> items,
     Map<String, SeriesDetail> details,
     String query,
-  ) async {
-    final List<String> candidates = <String>[
-      for (final SeriesSummary item in items)
-        if (titleMatchesQuery(item.title, query) &&
-            (details[item.id]?.series?.isMultiSeason ?? false) &&
-            _needsSeasonProbe(item.id, details[item.id]))
-          item.id,
-    ].take(_seasonCountProbeLimit).toList();
-    await Future.wait<void>(<Future<void>>[
-      for (final String id in candidates) _probeSeasonCount(client, id, details[id]),
-    ]);
+  ) {
+    final Map<String, String> candidates = <String, String>{};
+    for (final SeriesSummary item in items) {
+      final SeriesDetail? detail = details[item.id];
+      if (detail?.series?.isMultiSeason != true) continue;
+      final String key = _seasonKey(item.id, detail);
+      if (!candidates.containsKey(key) &&
+          _needsSeasonProbe(key) &&
+          titleMatchesQuery(item.title, query)) {
+        candidates[key] = item.id;
+        if (candidates.length == _seasonCountProbeLimit) break;
+      }
+    }
+    return candidates;
   }
 
-  bool _needsSeasonProbe(String seriesId, SeriesDetail? detail) {
-    final String key = _seasonKey(seriesId, detail);
+  bool _needsSeasonProbe(String key) {
     if (_seasonCountCache.containsKey(key)) {
       return false;
     }
@@ -229,26 +265,27 @@ class SdkCatalogRepository implements CatalogRepository {
   Future<void> _probeSeasonCount(
     OpenhongguoClient client,
     String seriesId,
-    SeriesDetail? detail,
+    String key,
   ) async {
     try {
       final Album album = await client.seasons(seriesId);
       final int count = album.seasonCount > 0
           ? album.seasonCount
           : album.seasons.length;
-      final String key = _seasonKey(seriesId, detail);
       if (count > 0) {
+        if (_seasonCountCache.length >= _seasonCacheLimit) {
+          _seasonCountCache.remove(_seasonCountCache.keys.first);
+        }
         _seasonCountCache[key] = count;
-      } else {
-        // 查到了但一季都没有：多半是服务端抖动，按失败处理（冷却后再探），
-        // 否则 0 被永久记住，卡片再也不显示季数。
-        _seasonProbeFailedAt[key] = _now();
+        return;
       }
     } catch (_) {
-      // 季接口失败不影响搜索结果本身，卡片不显示季数即可；
-      // 只记下失败时间，冷却期内不重复探测。
-      _seasonProbeFailedAt[_seasonKey(seriesId, detail)] = _now();
+      // 季接口失败或返回 0 均不影响搜索结果，冷却后允许再探。
     }
+    if (_seasonProbeFailedAt.length >= _seasonCacheLimit) {
+      _seasonProbeFailedAt.remove(_seasonProbeFailedAt.keys.first);
+    }
+    _seasonProbeFailedAt[key] = _now();
   }
 
   String _seasonKey(String seriesId, SeriesDetail? detail) {
@@ -383,6 +420,8 @@ class SdkCatalogRepository implements CatalogRepository {
   final Map<String, Future<SeriesDetailData>> _detailInFlight =
       <String, Future<SeriesDetailData>>{};
   final Map<String, _CachedFeed> _kindFeedCache = <String, _CachedFeed>{};
+  final Map<String, Future<List<Drama>>> _poolInFlight =
+      <String, Future<List<Drama>>>{};
 
   @override
   Future<SeriesDetailData> seriesDetail(String seriesId) {
@@ -390,7 +429,7 @@ class SdkCatalogRepository implements CatalogRepository {
     if (cached != null && cached.isFresh) {
       return Future<SeriesDetailData>.value(cached.data);
     }
-    return _detailInFlight[seriesId] ??= _dedupe(
+    return _dedupe(
       _detailInFlight,
       seriesId,
       () => _fetchDetail(seriesId),
@@ -487,6 +526,20 @@ class SdkCatalogRepository implements CatalogRepository {
     if (cached != null && cached.isFresh) {
       return cached.items;
     }
+    // 不同剧的详情可以同时加载；相同类型只需要一条串行翻页链。
+    return _dedupe(
+      _poolInFlight,
+      kind,
+      () => _fetchPool(client, kind, channel, cached),
+    );
+  }
+
+  Future<List<Drama>> _fetchPool(
+    OpenhongguoClient client,
+    String kind,
+    String channel,
+    _CachedFeed? cached,
+  ) async {
     final List<Drama> pool = <Drama>[];
     String cursor = '';
     for (int page = 0; page < _recommendPoolPages; page++) {
@@ -751,7 +804,8 @@ class SdkPlaybackRepository implements PlaybackRepository {
   }
 
   void _rememberEpisodes(String seriesId, List<EpisodeInfo> items) {
-    if (_episodesCache.length >= _episodesCacheLimit) {
+    if (_episodesCache.length >= _episodesCacheLimit &&
+        !_episodesCache.containsKey(seriesId)) {
       _episodesCache.remove(
         _episodesCache.keys.reduce(
           (String a, String b) =>
@@ -774,9 +828,9 @@ class SdkPlaybackRepository implements PlaybackRepository {
             seriesId,
             EpisodeOptions(cursor: cursor, pageSize: 100),
           );
-          all.addAll(<EpisodeInfo>[
-            for (final Episode e in result.items) episodeInfoFrom(e),
-          ]);
+          for (final Episode episode in result.items) {
+            all.add(episodeInfoFrom(episode));
+          }
           if (!result.hasMore || result.cursor.isEmpty) {
             break;
           }
@@ -853,6 +907,7 @@ class SdkPlaybackRepository implements PlaybackRepository {
   @override
   Future<PlaybackBundle> resolveForPlayback(String episodeId) {
     return _dedupe(_foreground, episodeId, () async {
+      final int epoch = _cacheEpoch[episodeId] ?? 0;
       final PlaybackBundle initial = await resolve(episodeId);
       if (!initial.allUndecodable) {
         return initial;
@@ -880,8 +935,14 @@ class SdkPlaybackRepository implements PlaybackRepository {
         },
       );
       if (recovered != null) {
-        _rememberPlayback(episodeId, recovered);
-        _logResolve('fresh device recovered episode=$episodeId');
+        // 设备轮换也可能晚于 invalidate 返回，不能覆盖新一轮已缓存的地址。
+        if (epoch == (_cacheEpoch[episodeId] ?? 0)) {
+          _rememberPlayback(episodeId, recovered);
+        }
+        _logResolve(
+          'fresh device recovered episode=$episodeId',
+          kind: ResolveLogKind.recovery,
+        );
         return recovered;
       }
       return refreshed;
@@ -924,11 +985,13 @@ class SdkPlaybackRepository implements PlaybackRepository {
         _logResolve(
           'ok episode=$episodeId streams=${bundle.streams.length} codecs=$codecs'
           '${attempt > 0 ? ' retry=$attempt' : ''}',
+          kind: attempt > 0 ? ResolveLogKind.retry : ResolveLogKind.ordinary,
         );
         return bundle;
       } on ApiException catch (error) {
         _logResolve(
           'fail episode=$episodeId attempt=$attempt error=$error',
+          kind: ResolveLogKind.failure,
         );
         if (!_retryableResolve(error.code) || attempt >= _backoff.length) {
           rethrow;
@@ -976,13 +1039,22 @@ class SdkPlaybackRepository implements PlaybackRepository {
     }
   }
 
+  static final _androidLog = ResolveLogQueue();
+
   /// 播放解析诊断日志。写入系统临时目录的 `apex-resolve.log`。
   ///
   /// 线上「匿名设备次数已用尽」这类报错只有错误码，看不出是哪一集、
   /// 失败在分集列表还是播放解析上，出问题时要靠这份日志定位。
-  static void _logResolve(String line) {
+  static void _logResolve(
+    String line, {
+    ResolveLogKind kind = ResolveLogKind.ordinary,
+  }) {
     final String stamp = DateTime.now().toIso8601String();
     debugPrint('[resolve] $line');
+    if (Platform.isAndroid) {
+      _androidLog.add('$stamp $line', kind);
+      return;
+    }
     try {
       File('${Directory.systemTemp.path}/apex-resolve.log').writeAsStringSync(
         '$stamp $line\n',

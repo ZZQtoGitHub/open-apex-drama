@@ -99,8 +99,16 @@ Future<void> main() async {
   // Linux 自本版起有原生桥（见 [_linuxSdkBridge]），只有裁剪构建才回退演示数据。
   final bool sdkAvailable = !Platform.isLinux || _linuxSdkBridge;
   if (sdkAvailable) {
-    await RuntimeConfig.applyCached();
-    unawaited(RuntimeConfig.load());
+    try {
+      await RuntimeConfig.applyCached();
+    } catch (_) {
+      // 缓存读取失败不应阻断 UI 启动；RuntimeConfig 仍保留内置默认值，
+      // 后台刷新成功后再更新后续创建的 SDK 客户端。
+      diagnostics.record('runtime_config_cache_failed');
+    }
+    // load() 的 SharedPreferences 前置读取在服务内部无法覆盖所有插件异常，
+    // 用边界捕获未处理 Future，避免后台错误污染全局 unhandled handler。
+    unawaited(_loadRuntimeConfigInBackground());
   }
   TelemetryService.instance.trackAppLaunch();
   runApp(
@@ -127,4 +135,12 @@ Future<void> _autoDetectTvControl() async {
     return;
   }
   await autoEnableTvControlOnTv();
+}
+
+Future<void> _loadRuntimeConfigInBackground() async {
+  try {
+    await RuntimeConfig.load();
+  } catch (_) {
+    DiagnosticLog.instance.record('runtime_config_load_failed');
+  }
 }

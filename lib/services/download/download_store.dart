@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -57,27 +58,25 @@ class DownloadStore {
     String title = id;
     List<int> seed = const <int>[];
     Map<String, int> numbers = const <String, int>{};
-    if (await metaFile.exists()) {
-      try {
-        final Map<String, dynamic> meta =
-            jsonDecode(await metaFile.readAsString()) as Map<String, dynamic>;
-        title = meta['title'] is String ? meta['title'] as String : title;
-        if (meta['coverSeed'] is List) {
-          seed = <int>[
-            for (final Object? v in meta['coverSeed'] as List)
-              if (v is int) v,
-          ];
-        }
-        if (meta['episodes'] is List) {
-          numbers = <String, int>{
-            for (final Object? item in meta['episodes'] as List)
-              if (item is Map && item['id'] is String && item['number'] is int)
-                item['id'] as String: item['number'] as int,
-          };
-        }
-      } catch (_) {
-        // meta 损坏时按目录名展示，不影响已下载文件的可用性。
+    try {
+      final Map<String, dynamic> meta =
+          jsonDecode(await metaFile.readAsString()) as Map<String, dynamic>;
+      title = meta['title'] is String ? meta['title'] as String : title;
+      if (meta['coverSeed'] is List) {
+        seed = <int>[
+          for (final Object? v in meta['coverSeed'] as List)
+            if (v is int) v,
+        ];
       }
+      if (meta['episodes'] is List) {
+        numbers = <String, int>{
+          for (final Object? item in meta['episodes'] as List)
+            if (item is Map && item['id'] is String && item['number'] is int)
+              item['id'] as String: item['number'] as int,
+        };
+      }
+    } catch (_) {
+      // meta 损坏时按目录名展示，不影响已下载文件的可用性。
     }
     final Map<String, DownloadedEpisode> episodes = <String, DownloadedEpisode>{};
     await for (final FileSystemEntity entry in Directory(dirPath).list()) {
@@ -96,10 +95,11 @@ class DownloadStore {
         continue;
       }
       final int stat = (await entry.stat()).size;
-      episodes[name.substring(0, name.length - 4)] = DownloadedEpisode(
-        episodeId: name.substring(0, name.length - 4),
+      final String episodeId = name.substring(0, name.length - 4);
+      episodes[episodeId] = DownloadedEpisode(
+        episodeId: episodeId,
         sizeBytes: stat,
-        number: numbers[name.substring(0, name.length - 4)] ?? 0,
+        number: numbers[episodeId] ?? 0,
       );
     }
     if (episodes.isEmpty) {
@@ -109,7 +109,7 @@ class DownloadStore {
       id: id,
       title: title,
       coverSeed: seed,
-      episodes: Map<String, DownloadedEpisode>.of(episodes),
+      episodes: episodes,
     );
   }
 
@@ -151,18 +151,21 @@ class DownloadStore {
       '$root${Platform.pathSeparator}$dramaId'
       '${Platform.pathSeparator}meta.json',
     );
-    final Future<void> pending =
-        _metaLocks[meta.path] ?? Future<void>.value();
-    final Future<void> next = pending.then(
-      (_) => _writeMetaLocked(meta, title, coverSeed, episodeId, episodeNumber),
-    );
-    _metaLocks[meta.path] = next.whenComplete(() {
-      // 任务链结束后清锁，避免长期驻留。
-      if (identical(_metaLocks[meta.path], next)) {
+    final Future<void>? pending = _metaLocks[meta.path];
+    // 锁只传递「前一笔已结束」，写入错误由本次调用者处理，不能毒化后续重试。
+    final Completer<void> released = Completer<void>();
+    _metaLocks[meta.path] = released.future;
+    try {
+      if (pending != null) {
+        await pending;
+      }
+      await _writeMetaLocked(meta, title, coverSeed, episodeId, episodeNumber);
+    } finally {
+      if (identical(_metaLocks[meta.path], released.future)) {
         _metaLocks.remove(meta.path);
       }
-    });
-    return next;
+      released.complete();
+    }
   }
 
   static Future<void> _writeMetaLocked(

@@ -109,7 +109,7 @@ class _DownloadedList extends ConsumerWidget {
           itemCount: data.dramas.length,
           itemBuilder: (BuildContext context, int index) {
             final DownloadedDrama drama = data.dramas[index];
-            return _DramaCard(drama: drama);
+            return _DramaCard(key: ValueKey<String>(drama.id), drama: drama);
           },
         );
       },
@@ -118,7 +118,7 @@ class _DownloadedList extends ConsumerWidget {
 }
 
 class _DramaCard extends ConsumerStatefulWidget {
-  const _DramaCard({required this.drama});
+  const _DramaCard({super.key, required this.drama});
 
   final DownloadedDrama drama;
 
@@ -136,11 +136,14 @@ class _DramaCardState extends ConsumerState<_DramaCard> {
     if (_deleting) {
       return;
     }
+    // 等待目录查询期间，后台下载完成可能会刷新、重排整个列表。
+    final String dramaId = drama.id;
+    final DownloadManager manager = ref.read(downloadManagerProvider);
     setState(() => _deleting = true);
     String? error;
     try {
       for (final String root in await DownloadPaths.knownRoots()) {
-        await DownloadStore.deleteEpisode(root, drama.id, episodeId);
+        await DownloadStore.deleteEpisode(root, dramaId, episodeId);
       }
     } catch (e) {
       // Windows 上文件被占用（正被播放/杀毒扫描）会抛：提示而不是静默。
@@ -157,7 +160,7 @@ class _DramaCardState extends ConsumerState<_DramaCard> {
       }
       return;
     }
-    ref.invalidate(downloadStoreProvider);
+    manager.refreshStore();
   }
 
   void _play(DownloadedEpisode episode) {
@@ -187,12 +190,13 @@ class _DramaCardState extends ConsumerState<_DramaCard> {
         episodeTitles: const <String>[],
       );
 
+  List<DownloadedEpisode> _sortedEpisodes() => drama.episodes.values.toList()
+      ..sort((DownloadedEpisode a, DownloadedEpisode b) =>
+          a.number.compareTo(b.number));
+
   @override
   Widget build(BuildContext context) {
     final AppColors colors = context.colors;
-    final List<DownloadedEpisode> episodes = drama.episodes.values.toList()
-      ..sort((DownloadedEpisode a, DownloadedEpisode b) =>
-          a.number.compareTo(b.number));
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(14),
@@ -246,7 +250,7 @@ class _DramaCardState extends ConsumerState<_DramaCard> {
           ),
           if (_expanded) ...<Widget>[
             const SizedBox(height: 8),
-            for (final DownloadedEpisode episode in episodes)
+            for (final DownloadedEpisode episode in _sortedEpisodes())
               _EpisodeRow(
                 episode: episode,
                 deleting: _deleting,

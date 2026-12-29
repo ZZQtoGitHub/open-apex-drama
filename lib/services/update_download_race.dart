@@ -173,7 +173,7 @@ class UpdateRace {
     );
   }
 
-  /// 建连并校验状态码；任何失败返回 null（响应体已排空，连接可复用）。
+  /// 建连并校验状态码；失败只取消本路响应，不关闭其他候选共用的 client。
   static Future<HttpClientResponse?> _open(
     String url,
     HttpClient client,
@@ -186,7 +186,7 @@ class UpdateRace {
         const Duration(seconds: 20),
       );
       if (response.statusCode != HttpStatus.ok) {
-        await response.drain<void>().catchError((Object _) => response);
+        await response.listen((_) {}).cancel();
         return null;
       }
       return response;

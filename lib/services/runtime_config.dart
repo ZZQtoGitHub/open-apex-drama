@@ -208,9 +208,14 @@ class RuntimeConfig {
     )) {
       try {
         final String? body = await request(Uri.parse(url));
-        final String? raw = _channelValue(body);
-        final String? signer = _signerField(body, 'url');
-        final String scopeValue = (_signerField(body, 'scope') ?? '').trim();
+        final Map<String, dynamic>? config = _decodeConfig(body);
+        if (config == null) {
+          continue;
+        }
+        final Object? signing = config['signer'];
+        final String? raw = _stringField(config['playback'], 'channel');
+        final String? signer = _stringField(signing, 'url');
+        final String scopeValue = (_stringField(signing, 'scope') ?? '').trim();
         if (raw == null && signer == null && scopeValue.isEmpty) {
           continue;
         }
@@ -221,7 +226,7 @@ class RuntimeConfig {
         if (signer != null) {
           signerUrl.value = signer.trim();
           await prefs.setString(_signerUrlKey, signerUrl.value);
-          final String token = (_signerField(body, 'token') ?? '').trim();
+          final String token = (_stringField(signing, 'token') ?? '').trim();
           signerToken.value = token;
           await prefs.setString(_signerTokenKey, token);
         }
@@ -240,46 +245,22 @@ class RuntimeConfig {
     DiagnosticLog.instance.record('runtime_config', {'ok': false});
   }
 
-  /// 从配置正文里取出 `signer.<field>`；结构不对返回 null。
-  static String? _signerField(String? body, String field) {
+  /// 各字段共用一次解析。无效配置静默换源，不输出响应正文。
+  static Map<String, dynamic>? _decodeConfig(String? body) {
     if (body == null || body.trim().isEmpty) {
       return null;
     }
     try {
       final Object? decoded = jsonDecode(body);
-      if (decoded is! Map) {
-        return null;
-      }
-      final Object? signer = decoded['signer'];
-      if (signer is! Map) {
-        return null;
-      }
-      final Object? value = signer[field];
-      return value is String ? value : null;
+      return decoded is Map<String, dynamic> ? decoded : null;
     } catch (_) {
       return null;
     }
   }
 
-  /// 从配置正文里取出 `playback.channel`；结构不对返回 null。
-  static String? _channelValue(String? body) {
-    if (body == null || body.trim().isEmpty) {
-      return null;
-    }
-    try {
-      final Object? decoded = jsonDecode(body);
-      if (decoded is! Map) {
-        return null;
-      }
-      final Object? playback = decoded['playback'];
-      if (playback is! Map) {
-        return null;
-      }
-      final Object? channel = playback['channel'];
-      return channel is String ? channel : null;
-    } catch (_) {
-      return null;
-    }
+  static String? _stringField(Object? section, String field) {
+    final Object? value = section is Map ? section[field] : null;
+    return value is String ? value : null;
   }
 
   static void _apply(PlaybackChannel channel) {

@@ -20,7 +20,9 @@ class UpdateService {
   /// Linux 已接入应用内更新（下载 `linux-x64.tar.gz`，由随包的
   /// `data/update.sh` 替换安装目录），不再像早期那样整体禁用；四个平台都
   /// 走同一套检查。
-  static bool get isSupported => true;
+  // 共存测试包不能安装上游正式包，否则会误导用户切回另一应用。
+  static bool get isSupported =>
+      !const bool.fromEnvironment('APEX_COEXIST');
 
   static const String _owner = 'Sxuan-Coder';
   static const String _repo = 'open-apex-drama';
@@ -116,18 +118,6 @@ class UpdateService {
     if (!isSupported) {
       return null;
     }
-    final UpdateTarget target = targetOverride ?? _currentTarget();
-    // Android 按设备 ABI 选包：取一次后透传三条路径。探测失败（无
-    // binding 的纯单测、老安装包无此通道等）只回落 arm64 默认行为，
-    // 绝不能拖垮更新检查本身。
-    String? androidAbiToken = androidAbiTokenOverride;
-    if (androidAbiToken == null && target == UpdateTarget.android) {
-      try {
-        androidAbiToken = await deviceAndroidAbiToken();
-      } on Object {
-        androidAbiToken = null;
-      }
-    }
     if (useCache) {
       final UpdateInfo? cached = await _readCache(currentVersion, channel);
       if (cached != null) {
@@ -139,6 +129,20 @@ class UpdateService {
       );
       if (cachedNoUpdate == true) {
         return null;
+      }
+    }
+
+    // 缓存已含选好的地址或「已是最新」，仅重新选资产时才探测 ABI。
+    final UpdateTarget target = targetOverride ?? _currentTarget();
+    // Android 按设备 ABI 选包：取一次后透传三条路径。探测失败（无
+    // binding 的纯单测、老安装包无此通道等）只回落 arm64 默认行为，
+    // 绝不能拖垮更新检查本身。
+    String? androidAbiToken = androidAbiTokenOverride;
+    if (androidAbiToken == null && target == UpdateTarget.android) {
+      try {
+        androidAbiToken = await deviceAndroidAbiToken();
+      } on Object {
+        androidAbiToken = null;
       }
     }
 
@@ -477,12 +481,9 @@ class UpdateService {
       final HttpClientResponse response = await request.close().timeout(
         _manifestTimeout,
       );
-      if (response.statusCode != HttpStatus.ok) {
-        await response.drain<void>().catchError((Object _) => response);
-        return null;
-      }
-      if (response.contentLength > _maxManifestBytes) {
-        await response.drain<void>().catchError((Object _) => response);
+      // 每次尝试独占 client，finally 强制关闭，无需等待异常响应体传完。
+      if (response.statusCode != HttpStatus.ok ||
+          response.contentLength > _maxManifestBytes) {
         return null;
       }
       final String body = await response
