@@ -31,7 +31,7 @@ class _StreamErrorPlayer extends FakePlatformPlayer {
 }
 
 class _RetiringPlayer extends _StreamErrorPlayer {
-  final release = Completer<void>();
+  final disposalGate = Completer<void>();
   int disposalCount = 0;
 
   void failDecode() {
@@ -45,7 +45,7 @@ class _RetiringPlayer extends _StreamErrorPlayer {
   @override
   Future<void> dispose() async {
     disposalCount++;
-    await release.future;
+    await disposalGate.future;
     await super.dispose();
   }
 }
@@ -249,7 +249,7 @@ void main() {
     await tester.tap(find.byIcon(Icons.skip_next_rounded));
     await tester.pump();
     expect(creations, 1);
-    first.release.complete();
+    first.disposalGate.complete();
     await settleOpen(tester);
     expect(first.disposalCount, 1);
     expect(creations, 2);

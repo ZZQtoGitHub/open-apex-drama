@@ -91,9 +91,9 @@ void main() {
     c.invalidate(suggestProvider('4'));
     await c.read(suggestProvider('4').future);
     await c.pump();
-    expect(c.exists(suggestProvider('0')), isFalse);
+    expect(c.read(suggestProvider('0').exist), isFalse);
     for (int i = 1; i < 17; i++) {
-      expect(c.exists(suggestProvider('$i')), isTrue);
+      expect(c.read(suggestProvider('$i').exist), isTrue);
     }
   });
 
@@ -114,7 +114,7 @@ void main() {
       expect(c.read(key).value, ['A']);
       sub.close();
       await tester.pump(Duration.zero);
-      expect(c.exists(key), isFalse);
+      expect(c.read(key.exist), isFalse);
     } finally {
       c.dispose();
     }
@@ -148,7 +148,7 @@ void main() {
       await c.read(homeFeedProvider(HomeFeedKey('推荐', '$i')).future);
     }
     await c.pump();
-    expect(c.exists(homeFeedProvider(const HomeFeedKey('推荐', '0'))), isFalse);
+    expect(c.read(homeFeedProvider(const HomeFeedKey('推荐', '0')).exist), isFalse);
     expect(await c.read(home.future), same(first));
     expect(repo.feeds, 10);
   });
@@ -161,7 +161,7 @@ void main() {
     final page = homeFeedProvider(const HomeFeedKey('推荐', 'next'));
     expect((await c.read(page.future)).isFallback, isTrue);
     await c.pump();
-    expect(c.exists(page), isFalse);
+    expect(c.read(page.exist), isFalse);
     final recovered = await c.read(page.future);
     expect(recovered.isFallback, isFalse);
     await c.pump();
