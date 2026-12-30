@@ -18,7 +18,9 @@ concurrency:
 jobs:
   ios-perf:
     if: github.repository == 'ZZQtoGitHub/open-apex-drama'
-    runs-on: macos-15
+    # Keep the build host on Intel while the macOS ARM64 pool is capacity constrained.
+    # flutter build ios still cross-compiles an ARM64 iPhoneOS device application.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
