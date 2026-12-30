@@ -169,7 +169,12 @@ class _DanmakuLayerState extends State<DanmakuLayer>
     widget.position.addListener(_onPosition);
     widget.playing.addListener(_onPlayingChanged);
     _base = widget.position.value;
-    _ticker.start();
+    // 暂停时没有补间工作：不启动常驻 Ticker，避免手机锁屏/暂停画面仍
+    // 每帧执行一次回调。时钟先对齐真实位置，恢复播放时再从零开始计时。
+    _clock.value = _base;
+    if (widget.playing.value) {
+      _ticker.start();
+    }
   }
 
   @override
@@ -180,6 +185,9 @@ class _DanmakuLayerState extends State<DanmakuLayer>
       widget.position.addListener(_onPosition);
       _base = widget.position.value;
       _correction = Duration.zero;
+      if (!widget.playing.value) {
+        _clock.value = _base;
+      }
     }
     if (oldWidget.playing != widget.playing) {
       oldWidget.playing.removeListener(_onPlayingChanged);
@@ -228,9 +236,25 @@ class _DanmakuLayerState extends State<DanmakuLayer>
   /// 播放/暂停切换时把补间基准对齐到真实位置，避免恢复播放时跳一下。
   void _onPlayingChanged() {
     _base = widget.position.value;
-    _baseAtTick = _tickNow;
     _correction = Duration.zero;
-    if (!widget.playing.value) {
+    if (widget.playing.value) {
+      if (!_ticker.isActive) {
+        // Ticker.stop() 重置 elapsed；下一次恢复时也从零开始，避免把暂停前
+        // 的 elapsed 与新一轮 Ticker 混算成负的补间时间。
+        _tickNow = Duration.zero;
+        _baseAtTick = Duration.zero;
+        _ticker.start();
+      } else {
+        // 替换 playing listenable 但值仍为 true 时不能把活跃 Ticker 的
+        // elapsed 清零，否则下一帧会把整段旧 elapsed 当成新补间。
+        _baseAtTick = _tickNow;
+      }
+    } else {
+      if (_ticker.isActive) {
+        _ticker.stop();
+      }
+      _tickNow = Duration.zero;
+      _baseAtTick = Duration.zero;
       _clock.value = _base;
     }
   }
@@ -268,7 +292,8 @@ class _DanmakuLayerState extends State<DanmakuLayer>
     );
     if (progress >= 1) {
       _base += correction;
-      _baseAtTick = tickNow;
+      // 修正目标对应补间开始时刻。若改用结束时刻，下一帧会丢掉补间期间的播放时间。
+      _baseAtTick = _correctionStartedAtTick;
       _correction = Duration.zero;
       final Duration corrected = pos + correction;
       return corrected.isNegative ? Duration.zero : corrected;
