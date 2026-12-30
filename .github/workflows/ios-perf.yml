@@ -1,0 +1,83 @@
+name: iOS performance coexist unsigned IPA
+
+on:
+  push:
+    branches: ['perf/android-mobile']
+    paths:
+      - '.github/workflows/ios-perf.yml'
+      - 'tool/verify_ios_perf_ipa.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-perf:
+    if: github.repository == 'ZZQtoGitHub/open-apex-drama'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - name: Resolve dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test coexist update guard
+        run: flutter test --dart-define=APEX_COEXIST=true test/update_coexist_test.dart
+
+      - name: Configure isolated coexist build
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          project = Path('ios/Runner.xcodeproj/project.pbxproj')
+          text = project.read_text()
+          old = 'PRODUCT_BUNDLE_IDENTIFIER = com.apex.apexduanju;'
+          assert text.count(old) == 3, 'Unexpected Runner build configurations'
+          project.write_text(text.replace(old, 'PRODUCT_BUNDLE_IDENTIFIER = com.apex.apexduanju.perf;'))
+          path = Path('ios/Runner/Info.plist')
+          with path.open('rb') as stream:
+              info = plistlib.load(stream)
+          info['CFBundleDisplayName'] = 'ApexDrama 性能版'
+          info['CFBundleName'] = 'ApexDrama Perf'
+          with path.open('wb') as stream:
+              plistlib.dump(info, stream)
+          PY
+
+      - name: Build iOS device release without signing
+        run: flutter build ios --release --no-codesign --dart-define=APEX_COEXIST=true
+
+      - name: Package unsigned IPA
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -eu
+          mkdir -p out build/ios/perf-package/Payload
+          cp -R build/ios/iphoneos/Runner.app build/ios/perf-package/Payload/
+          ipa="ApexDrama-perf-${SOURCE_COMMIT:0:8}_ios_unsigned.ipa"
+          (cd build/ios/perf-package && ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/out/$ipa")
+          python3 tool/verify_darwin_video_plugin.py ios "out/$ipa"
+          python3 tool/verify_ios_perf_ipa.py "out/$ipa" --commit "$SOURCE_COMMIT" --output out
+          cat out/ios-build-info.json >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ApexDrama-perf-ios-unsigned-${{ github.sha }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
