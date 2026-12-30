@@ -187,10 +187,16 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
     // 「我的」页统计走真实本地数据：追剧 = 继续观看条数，
     // 收藏 / 历史 = 对应列表条数，与追剧页天然联动。
-    final int followingCount = ref.watch(continueWatchingProvider).length;
-    final int favoriteCount =
-        ref.watch(favoritesProvider).value?.length ?? 0;
-    final int historyCount = ref.watch(historyProvider).value?.length ?? 0;
+    // 只订阅计数，连续写入同一集的播放秒数不需要替换整页。
+    final followingCount = ref.watch(
+      continueWatchingProvider.select((entries) => entries.length),
+    );
+    final favoriteCount = ref.watch(
+      favoritesProvider.select((entries) => entries.value?.length ?? 0),
+    );
+    final historyCount = ref.watch(
+      historyProvider.select((entries) => entries.value?.length ?? 0),
+    );
 
     return AmbientGlow(
       bottomGlow: true,

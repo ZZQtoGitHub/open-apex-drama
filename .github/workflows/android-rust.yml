@@ -42,8 +42,13 @@ jobs:
           cargo test --locked
           cargo build --release --locked
 
-      - name: Resolve dependencies
-        run: flutter pub get
+      - name: Resolve Android preview dependencies
+        # Only in this disposable Android checkout. Let pub regenerate the
+        # package graph so neither the font nor a stale font entry is bundled.
+        run: |
+          flutter pub remove cupertino_icons
+          flutter pub get
+          python3 -B tool/test_android_preview_icons.py
       - name: Analyze
         run: flutter analyze
       - name: Test

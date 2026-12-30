@@ -56,6 +56,7 @@ import '../widgets/poster_artwork.dart';
 import '../widgets/super_resolution_sheet.dart';
 
 part 'player_cast_part.dart';
+part 'player_timeline_part.dart';
 
 /// 打开播放页。
 ///
@@ -500,6 +501,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 倍速，松手恢复用户原倍速。桌面点按 → 照旧快进 5 秒。
   /// 快进/快退由左右滑动与键盘 ←/→ 承担，长按不再做 10 秒步进。
   bool _holdSpeedActive = false;
+  // 提示只显示整秒。长按期间复用主路位置订阅，不为每个小数秒重建胶囊。
+  final _holdTimes = ValueNotifier((0, 0));
   static const double _holdRate = 2.0;
   static const double _holdRateHigh = 3.0;
 
@@ -1758,6 +1761,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _videoParamsSub?.cancel();
     _danmakuPlaying.dispose();
     _danmakuClock.dispose();
+    _holdTimes.dispose();
     _cancelFocusRetry();
     _pageFocus.dispose();
     _playButtonFocus.dispose();
@@ -1793,11 +1797,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _positionSub?.cancel();
     _playingSub?.cancel();
     _danmakuClock.value = player.state.position;
+    if (_holdSpeedActive) _syncHoldTimes(player);
     _positionSub = player.stream.position.listen((Duration position) {
       if (!_loading && position > Duration.zero && identical(player, _player)) {
         _lastStreamPosition = position;
       }
       _danmakuClock.value = position;
+      if (_holdSpeedActive) _syncHoldTimes(player);
       _maybeClearRecoveredError(player, position);
       _persistProgress();
       _maybeCaptureLastFrame(position);
@@ -3973,6 +3979,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _seekFromControls(player, total * fraction.clamp(0.0, 1.0));
   }
 
+  void _syncHoldTimes(Player player) {
+    _holdTimes.value = (
+      player.state.position.inSeconds,
+      player.state.duration.inSeconds,
+    );
+  }
+
   /// 长按开始：临时切到 [_activeHoldRate] 倍速，松手恢复用户原倍速。
   /// 左右两侧行为一致（快进/快退交给左右滑动）。
   void _startHoldSpeed() {
@@ -3981,6 +3994,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _holdSpeedActive = true;
+    _syncHoldTimes(player);
     player.setRate(_activeHoldRate);
     if (mounted) {
       setState(() {});
@@ -6063,17 +6077,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       ),
                       // 长按 2x 提示贴顶部居中（不挡画面）；
                       // 左右滑调进度仍用中央指示器。
-                      // 时间接位置流实时刷新：桌面长按动辄几十秒，
+                      // 时间随主路位置逐秒刷新：桌面长按动辄几十秒，
                       // 用 build 时的快照会一直停在长按起点（issue #88）。
                       if (_holdSpeedActive)
                         Align(
                           alignment: Alignment.topCenter,
                           child: Padding(
                             padding: const EdgeInsets.only(top: 104),
-                            child: StreamBuilder<Duration>(
-                              stream: _player?.stream.position,
-                              initialData: _player?.state.position,
-                              builder: (BuildContext context, _) =>
+                            child: ValueListenableBuilder<(int, int)>(
+                              valueListenable: _holdTimes,
+                              builder: (context, times, child) =>
                                   _SeekIndicator(data: _seekIndicatorData()),
                             ),
                           ),
@@ -6851,46 +6864,15 @@ class _PlaybackProgress extends StatelessWidget {
   final int episodeNumber;
   final int episodeTotal;
 
-  // 控制层淡出后仍然挂载。仅时间和进度条跟随位置刷新，底部按钮、
-  // 选集栏及其焦点节点不依赖位置。播放键仍单独监听 playing。
-  static final TextStyle _timeStyle = TextStyle(
-    fontSize: 11,
-    height: 1.2,
-    color: Colors.white.withValues(alpha: 0.72),
-  );
-
   Widget _buildTimeline() {
     return StreamBuilder<Duration>(
       stream: player.stream.duration,
       initialData: player.state.duration,
-      builder: (context, snapshot) {
-        final Duration total = snapshot.data ?? Duration.zero;
-        final int totalMs = total.inMilliseconds;
-        return ValueListenableBuilder<Duration>(
-          valueListenable: position,
-          child: Text(_formatDuration(total), style: _timeStyle),
-          builder: (context, current, durationLabel) {
-            final double fraction = totalMs > 0
-                ? (current.inMilliseconds / totalMs).clamp(0.0, 1.0)
-                : 0.0;
-            return Row(
-              children: <Widget>[
-                Text(_formatDuration(current), style: _timeStyle),
-                Expanded(
-                  child: Semantics(
-                    label: '播放进度 ${(fraction * 100).round()}%',
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      child: _ProgressBar(value: fraction, onSeek: onSeek),
-                    ),
-                  ),
-                ),
-                durationLabel!,
-              ],
-            );
-          },
-        );
-      },
+      builder: (context, snapshot) => _PlaybackTimeline(
+        position: position,
+        total: snapshot.data ?? Duration.zero,
+        onSeek: onSeek,
+      ),
     );
   }
 
@@ -7208,112 +7190,6 @@ class _RailTextAction extends StatelessWidget {
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// 主播放进度条：拖动中只本地预览位置，松手才提交一次 seek。
-///
-/// issue #142：旧实现把每个拖动事件都变成一次 seek，快速拖动时
-/// 每秒几十上百个 seek 连发砸向播放器，画面卡顿甚至整进程崩溃。
-/// 与小窗进度条、全屏滑动调进度同一语义：预览只改显示，松手落点才 seek。
-class _ProgressBar extends StatefulWidget {
-  const _ProgressBar({required this.value, required this.onSeek});
-
-  final double value;
-  final ValueChanged<double> onSeek;
-
-  @override
-  State<_ProgressBar> createState() => _ProgressBarState();
-}
-
-class _ProgressBarState extends State<_ProgressBar> {
-  /// 拖动中的预览分数；非拖动时为 null，显示播放器真实位置。
-  double? _dragPreview;
-
-  // 播放 / 拖动只改变已播宽度和圆点位置。底轨与圆点本身不依赖进度或主题。
-  static const BorderRadius _radius = BorderRadius.all(Radius.circular(1));
-  static final Widget _track = Container(
-    height: 2,
-    decoration: BoxDecoration(
-      color: Colors.white.withValues(alpha: 0.24),
-      borderRadius: _radius,
-    ),
-  );
-  static final Widget _thumb = Container(
-    width: 8,
-    height: 8,
-    decoration: BoxDecoration(
-      shape: BoxShape.circle,
-      color: AppTokens.immersiveAccent,
-      border: Border.all(color: Colors.white.withValues(alpha: 0.85)),
-    ),
-  );
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      height: 22,
-      child: LayoutBuilder(
-        builder: (BuildContext context, BoxConstraints constraints) {
-          final double width = constraints.maxWidth;
-          final double playedWidth = width * (_dragPreview ?? widget.value);
-
-          double? fractionAt(Offset localPosition) {
-            if (width <= 0) {
-              return null;
-            }
-            return (localPosition.dx / width).clamp(0.0, 1.0);
-          }
-
-          return GestureDetector(
-            key: const Key('player-progress-bar'),
-            behavior: HitTestBehavior.opaque,
-            // 单击：抬起时 seek 一次；拖动获胜后 tap 不再触发，
-            // 故一次拖动全程只在松手时发一次 seek。
-            onTapUp: (TapUpDetails details) {
-              final double? fraction = fractionAt(details.localPosition);
-              if (fraction != null) {
-                widget.onSeek(fraction);
-              }
-            },
-            onHorizontalDragStart: (DragStartDetails details) {
-              setState(() => _dragPreview = fractionAt(details.localPosition));
-            },
-            onHorizontalDragUpdate: (DragUpdateDetails details) {
-              setState(() => _dragPreview = fractionAt(details.localPosition));
-            },
-            onHorizontalDragEnd: (DragEndDetails details) {
-              final double? preview = _dragPreview;
-              setState(() => _dragPreview = null);
-              if (preview != null) {
-                widget.onSeek(preview);
-              }
-            },
-            onHorizontalDragCancel: () {
-              setState(() => _dragPreview = null);
-            },
-            child: Stack(
-              alignment: Alignment.centerLeft,
-              children: <Widget>[
-                _track,
-                Container(
-                  width: playedWidth,
-                  height: 2,
-                  decoration: const BoxDecoration(
-                    color: AppTokens.immersiveAccent,
-                    borderRadius: _radius,
-                  ),
-                ),
-                Positioned(
-                  left: (playedWidth - 4).clamp(0, width),
-                  child: _thumb,
-                ),
-              ],
-            ),
-          );
-        },
       ),
     );
   }

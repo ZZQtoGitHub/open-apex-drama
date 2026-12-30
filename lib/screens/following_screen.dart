@@ -202,13 +202,13 @@ class _ContinueTab extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final double horizontal = horizontalPagePadding(context);
-    final List<WatchSnapshot> continueList = ref.watch(
-      continueWatchingProvider,
+    final count = ref.watch(
+      continueWatchingProvider.select((entries) => entries.length),
     );
     final List<WatchSnapshot> favorites =
         ref.watch(favoritesProvider).value ?? const <WatchSnapshot>[];
 
-    if (continueList.isEmpty) {
+    if (count == 0) {
       return const Center(
         child: EmptyState(
           icon: Icons.play_circle_outline_rounded,
@@ -222,73 +222,83 @@ class _ContinueTab extends ConsumerWidget {
     final double width = MediaQuery.sizeOf(context).width;
     final int columns = width >= 1160 ? 3 : (width >= 720 ? 2 : 1);
 
-    return ListView(
-      padding: EdgeInsets.fromLTRB(horizontal, 18, horizontal, 28),
-      children: <Widget>[
-        for (int i = 0; i < continueList.length; i += columns)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 20),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                for (int j = i; j < i + columns; j++) ...<Widget>[
-                  Expanded(
-                    child: j < continueList.length
-                        ? _ContinueCard(snapshot: continueList[j])
-                        : const SizedBox.shrink(),
-                  ),
-                  if (j < i + columns - 1) const SizedBox(width: 16),
-                ],
-              ],
+    final rows = (count + columns - 1) ~/ columns;
+    final footer = <Widget>[
+      if (favorites.isNotEmpty) ...<Widget>[
+        SectionHeader(
+          title: '我的收藏',
+          trailing: '查看更多',
+          onTrailingTap: () => onOpenTab(FollowingTab.favorites),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 190,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: favorites.length,
+            separatorBuilder: (BuildContext _, int _) => const SizedBox(width: 11),
+            itemBuilder: (BuildContext context, int index) {
+              final Drama drama = favorites[index].toDrama();
+              return _MiniPoster(
+                drama: drama,
+                onTap: () => openDramaDetail(context, drama),
+              );
+            },
+          ),
+        ),
+        const SizedBox(height: 22),
+        Center(
+          child: Text(
+            '收藏的短剧会在这里持续更新',
+            style: TextStyle(
+              fontSize: 10.5,
+              height: 1.3,
+              color: context.colors.textTertiary,
             ),
           ),
-        if (favorites.isNotEmpty) ...<Widget>[
-          SectionHeader(
-            title: '我的收藏',
-            trailing: '查看更多',
-            onTrailingTap: () => onOpenTab(FollowingTab.favorites),
-          ),
-          const SizedBox(height: 12),
-          SizedBox(
-            height: 190,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: favorites.length,
-              separatorBuilder: (BuildContext _, int _) =>
-                  const SizedBox(width: 11),
-              itemBuilder: (BuildContext context, int index) {
-                final Drama drama = favorites[index].toDrama();
-                return _MiniPoster(
-                  drama: drama,
-                  onTap: () => openDramaDetail(context, drama),
-                );
-              },
-            ),
-          ),
-          const SizedBox(height: 22),
-          Center(
-            child: Text(
-              '收藏的短剧会在这里持续更新',
-              style: TextStyle(
-                fontSize: 10.5,
-                height: 1.3,
-                color: context.colors.textTertiary,
-              ),
-            ),
-          ),
-        ],
+        ),
       ],
+    ];
+    return ListView.builder(
+      padding: EdgeInsets.fromLTRB(horizontal, 18, horizontal, 28),
+      itemCount: rows + footer.length,
+      itemBuilder: (context, row) {
+        if (row >= rows) return footer[row - rows];
+        final start = row * columns;
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 20),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (int col = 0; col < columns; col++) ...[
+                if (col > 0) const SizedBox(width: 16),
+                Expanded(
+                  child: start + col < count
+                      ? _ContinueCard(index: start + col)
+                      : const SizedBox.shrink(),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 }
 
-class _ContinueCard extends StatelessWidget {
-  const _ContinueCard({required this.snapshot});
+// 列表只订阅长度，卡片按槽位订阅快照。同剧写进度时不用重建相邻卡片；
+// 置顶、删除、播完或同步换序时，受影响的槽位都会换成新快照。
+class _ContinueCard extends ConsumerWidget {
+  const _ContinueCard({required this.index});
 
-  final WatchSnapshot snapshot;
+  final int index;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final snapshot = ref.watch(
+      continueWatchingProvider.select((items) => items.elementAtOrNull(index)),
+    );
+    if (snapshot == null) return const SizedBox.shrink();
     final AppColors colors = context.colors;
     final Drama drama = snapshot.toDrama();
 
@@ -525,10 +535,11 @@ class _HistoryTab extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final AppColors colors = context.colors;
     final double horizontal = horizontalPagePadding(context);
-    final List<WatchSnapshot> history =
-        ref.watch(historyProvider).value ?? const <WatchSnapshot>[];
+    final count = ref.watch(
+      historyProvider.select((entries) => entries.value?.length ?? 0),
+    );
 
-    if (history.isEmpty) {
+    if (count == 0) {
       return const Center(
         child: EmptyState(
           icon: Icons.history_rounded,
@@ -540,14 +551,14 @@ class _HistoryTab extends ConsumerWidget {
 
     return ListView.separated(
       padding: EdgeInsets.fromLTRB(horizontal, 14, horizontal, 28),
-      itemCount: history.length + 1,
+      itemCount: count + 1,
       separatorBuilder: (BuildContext _, int _) => const SizedBox(height: 14),
       itemBuilder: (BuildContext context, int index) {
         if (index == 0) {
           return Row(
             children: <Widget>[
               Text(
-                '共 ${history.length} 条观看记录',
+                '共 $count 条观看记录',
                 style: TextStyle(
                   fontSize: 11,
                   height: 1.2,
@@ -573,40 +584,31 @@ class _HistoryTab extends ConsumerWidget {
             ],
           );
         }
-        final WatchSnapshot snapshot = history[index - 1];
-        return _HistoryRow(
-          snapshot: snapshot,
-          onTap: () => openPlayer(
-            context,
-            snapshot.toDrama(),
-            episodeNumber: snapshot.lastEpisodeNumber,
-          ),
-          onDelete: () => ref
-              .read(historyProvider.notifier)
-              .removeHistory(snapshot.seriesId),
-        );
+        return _HistoryRow(index: index - 1);
       },
     );
   }
 }
 
-class _HistoryRow extends StatelessWidget {
-  const _HistoryRow({
-    required this.snapshot,
-    required this.onTap,
-    required this.onDelete,
-  });
+class _HistoryRow extends ConsumerWidget {
+  const _HistoryRow({required this.index});
 
-  final WatchSnapshot snapshot;
-  final VoidCallback onTap;
-  final VoidCallback onDelete;
+  final int index;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final snapshot = ref.watch(
+      historyProvider.select((entries) => entries.value?.elementAtOrNull(index)),
+    );
+    if (snapshot == null) return const SizedBox.shrink();
     final AppColors colors = context.colors;
     final Drama drama = snapshot.toDrama();
     return InkWell(
-      onTap: onTap,
+      onTap: () => openPlayer(
+        context,
+        drama,
+        episodeNumber: snapshot.lastEpisodeNumber,
+      ),
       borderRadius: BorderRadius.circular(12),
       child: Row(
         children: <Widget>[
@@ -677,7 +679,9 @@ class _HistoryRow extends StatelessWidget {
           // 单条删除。
           IconButton(
             tooltip: '删除记录',
-            onPressed: onDelete,
+            onPressed: () => ref
+                .read(historyProvider.notifier)
+                .removeHistory(snapshot.seriesId),
             icon: Icon(
               Icons.delete_outline_rounded,
               size: 20,

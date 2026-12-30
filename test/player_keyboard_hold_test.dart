@@ -193,6 +193,19 @@ void main() {
       expect(find.text('00:07 / 02:00'), findsOneWidget);
       expect(find.text('00:00 / 02:00'), findsNothing);
 
+      final time = tester.widget(find.text('00:07 / 02:00'));
+      for (final ms in [7100, 7250, 7999]) {
+        player.tickPosition(Duration(milliseconds: ms));
+        await tester.pump();
+        expect(tester.widget(find.text('00:07 / 02:00')), same(time));
+      }
+      player.tickPosition(const Duration(seconds: 8));
+      await tester.pump();
+      expect(find.text('00:08 / 02:00'), findsOneWidget);
+      player.tickPosition(const Duration(seconds: 2));
+      await tester.pump();
+      expect(find.text('00:02 / 02:00'), findsOneWidget);
+
       await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump(const Duration(milliseconds: 100));
       // 放完预取下一集的延时定时器，避免「Timer still pending」。

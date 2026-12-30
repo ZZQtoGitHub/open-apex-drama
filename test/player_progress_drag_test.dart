@@ -5,6 +5,7 @@ import 'package:apexduanju/providers/data_providers.dart';
 import 'package:apexduanju/screens/player_screen.dart';
 import 'package:apexduanju/theme/app_theme.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show debugOnProfilePaint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -25,10 +26,10 @@ class _TimelinePlayer extends FakePlatformPlayer {
 /// 每秒几十上百个 seek 连发，画面卡顿并可致整进程崩溃。
 /// 修复后：拖动中只本地预览 Thumb，松手才提交一次 seek；单击同样一次。
 void main() {
-  late List<FakePlatformPlayer> created;
+  late List<_TimelinePlayer> created;
 
   setUp(() {
-    created = <FakePlatformPlayer>[];
+    created = <_TimelinePlayer>[];
     SharedPreferences.setMockInitialValues(<String, Object>{});
   });
 
@@ -59,7 +60,7 @@ void main() {
             environment: PlayerEnvironment(
               now: FakeClock().now,
               platformPlayerFactory: () {
-                final FakePlatformPlayer player = FakePlatformPlayer();
+                final player = _TimelinePlayer();
                 created.add(player);
                 return player;
               },
@@ -76,6 +77,22 @@ void main() {
       .toList();
 
   Finder progressBar() => find.byKey(const Key('player-progress-bar'));
+
+  void expectThumb(WidgetTester tester, double fraction) {
+    final canvas = find.descendant(
+      of: progressBar(),
+      matching: find.byType(CustomPaint),
+    );
+    final size = tester.getSize(canvas);
+    final x = (size.width * fraction).clamp(4.0, size.width);
+    expect(size.height, 22);
+    expect(
+      canvas,
+      paints
+        ..circle(x: x, y: 11, radius: 4)
+        ..circle(x: x, y: 11, radius: 3.5, style: PaintingStyle.stroke),
+    );
+  }
 
   testWidgets('控制栏隐藏时进度事件不重建时间行，显示时同步到最新位置', (tester) async {
     await pumpPlayer(tester);
@@ -120,8 +137,12 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
-            playbackRepositoryProvider.overrideWithValue(MockPlaybackRepository()),
+            catalogRepositoryProvider.overrideWithValue(
+              MockCatalogRepository(),
+            ),
+            playbackRepositoryProvider.overrideWithValue(
+              MockPlaybackRepository(),
+            ),
             rankRepositoryProvider.overrideWithValue(MockRankRepository()),
           ],
           child: MaterialApp(
@@ -170,26 +191,99 @@ void main() {
       expect(tester.widget(find.text('02:00')), same(total));
       expect(tester.widget(control), same(original));
 
+      // 同一秒内指针不能停；相同的读数不重建。跨过半个百分点时只换读屏值。
+      final row = find
+          .ancestor(of: progressBar(), matching: find.byType(Row))
+          .first;
+      final timeline = tester.widget(row);
+      final gesture = tester.widget(progressBar());
+      final time = tester.widget(find.text('00:30'));
+      final percent = tester.widget(progressLabel('播放进度 25%'));
+      final rowObject = tester.renderObject(row);
+      final barObject = tester.renderObject(
+        find.descendant(of: progressBar(), matching: find.byType(CustomPaint)),
+      );
+      // 观察真实帧中的 paintChild，而非仅调用 painter 检查绘制参数。
+      final previous = debugOnProfilePaint;
+      var rowPaints = 0;
+      var barPaints = 0;
+      const ticks = [30001, 30250, 30599, 30601, 30750, 30999];
+      for (final ms in ticks) {
+        player.tickPosition(Duration(milliseconds: ms));
+        debugOnProfilePaint = (child) {
+          if (identical(child, rowObject)) rowPaints++;
+          if (identical(child, barObject)) barPaints++;
+          previous?.call(child);
+        };
+        try {
+          await flushStream();
+        } finally {
+          debugOnProfilePaint = previous;
+        }
+        expectThumb(tester, ms / 120000);
+        expect(tester.widget(row), same(timeline));
+        expect(tester.widget(progressBar()), same(gesture));
+        expect(tester.widget(find.text('00:30')), same(time));
+        if (ms < 30600) {
+          expect(tester.widget(progressLabel('播放进度 25%')), same(percent));
+        } else {
+          expect(progressLabel('播放进度 26%'), findsOneWidget);
+        }
+      }
+      expect(rowPaints, 0);
+      expect(barPaints, ticks.length);
+      player.tickPosition(const Duration(seconds: 30));
+      await flushStream();
+
       player.emitDuration(const Duration(minutes: 1));
       await flushStream();
       expect(find.text('01:00'), findsOneWidget);
       expect(progressLabel('播放进度 50%'), findsOneWidget);
       expect(tester.widget(control), same(original));
+      expectThumb(tester, 0.5);
+      player.emitDuration(Duration.zero);
+      await flushStream();
+      expectThumb(tester, 0);
+      expect(progressLabel('播放进度 0%'), findsOneWidget);
+      player.emitDuration(const Duration(seconds: 29));
+      await flushStream();
+      expectThumb(tester, 1);
+      expect(progressLabel('播放进度 100%'), findsOneWidget);
     });
   }
 
-  testWidgets('拖动中不发 seek，松手只发一次且落点正确', (
-    WidgetTester tester,
-  ) async {
+  testWidgets('系统中断已开始的拖动：撤销预览，不误跳，随后仍能点按', (tester) async {
+    await pumpPlayer(tester);
+    final player = created.single;
+    // FakePlatformPlayer.open 只设置 state，不会像真实播放器那样发布时长事件。
+    player.emitDuration(FakePlatformPlayer.episodeDuration);
+    await tester.pumpAndSettle();
+    expect(find.text('02:00'), findsOneWidget);
+    final rect = tester.getRect(progressBar());
+    final gesture = await tester.startGesture(rect.center);
+    await gesture.moveBy(Offset(rect.width / 4, 0));
+    await tester.pump();
+    player.tickPosition(const Duration(seconds: 24));
+    await tester.pumpAndSettle();
+    expectThumb(tester, 0.75);
+    expect(find.text('00:24'), findsOneWidget);
+    await gesture.cancel();
+    await tester.pumpAndSettle();
+    expect(seekCalls(), isEmpty);
+    expectThumb(tester, 0.2);
+    await tester.tapAt(rect.center);
+    await tester.pumpAndSettle();
+    expect(seekCalls(), hasLength(1));
+    expect(player.state.position.inSeconds, 60);
+  });
+
+  testWidgets('拖动中不发 seek，松手只发一次且落点正确', (WidgetTester tester) async {
     await pumpPlayer(tester);
     expect(progressBar(), findsOneWidget);
     final int baseline = seekCalls().length;
 
     final Rect rect = tester.getRect(progressBar());
-    final Offset start = Offset(
-      rect.left + rect.width * 0.2,
-      rect.center.dy,
-    );
+    final Offset start = Offset(rect.left + rect.width * 0.2, rect.center.dy);
     final TestGesture gesture = await tester.startGesture(start);
     final int steps = 12;
     final double step = rect.width * 0.6 / steps;
@@ -221,9 +315,7 @@ void main() {
     final int baseline = seekCalls().length;
 
     final Rect rect = tester.getRect(progressBar());
-    await tester.tapAt(
-      Offset(rect.left + rect.width * 0.5, rect.center.dy),
-    );
+    await tester.tapAt(Offset(rect.left + rect.width * 0.5, rect.center.dy));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
@@ -234,9 +326,7 @@ void main() {
     );
   });
 
-  testWidgets('拖动进度条期间控制栏不自动隐藏，松手后恢复计时', (
-    WidgetTester tester,
-  ) async {
+  testWidgets('拖动进度条期间控制栏不自动隐藏，松手后恢复计时', (WidgetTester tester) async {
     await pumpPlayer(tester);
     await created.single.play();
     await tester.pump();

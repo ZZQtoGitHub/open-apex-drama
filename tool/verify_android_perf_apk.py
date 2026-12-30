@@ -12,6 +12,24 @@ import tempfile
 import zipfile
 
 
+def verify_preview_icons(archive, aot):
+    """Reject missing Material glyphs and references to the omitted font."""
+    root = 'assets/flutter_assets/'
+    manifest = archive.read(root + 'FontManifest.json')
+    names = archive.namelist()
+    for token in ('CupertinoIcons', 'cupertino_icons'):
+        if (any(token in name for name in names) or token.encode() in manifest
+                or token.encode() in aot or token.encode('utf-16le') in aot):
+            raise ValueError('Review Cupertino icon usage before omitting the font')
+    material = 'fonts/MaterialIcons-Regular.otf'
+    if not any(font['family'] == 'MaterialIcons' and
+               any(item['asset'] == material for item in font['fonts'])
+               for font in json.loads(manifest)):
+        raise ValueError('Missing MaterialIcons registration')
+    if not archive.read(root + material) or b'MaterialIcons' not in aot:
+        raise ValueError('Missing MaterialIcons font or binding')
+
+
 def verify(apk, sdk, *, rust=False):
     app_id = 'com.apex.apexduanju.rust' if rust else 'com.apex.apexduanju.perf'
     label = 'ApexDrama Rust' if rust else 'ApexDrama 性能版'
@@ -43,6 +61,8 @@ def verify(apk, sdk, *, rust=False):
             aot = archive.read('lib/arm64-v8a/libapp.so')
             if symbol.encode() not in aot or lib.encode() not in aot:
                 raise ValueError('Flutter AOT has no Rust binding')
+            verify_preview_icons(archive, aot)
+            extra['preview_icons'] = {'material': True, 'cupertino_icons': False}
             extra['rust_core'] = {'library': lib, 'symbol': symbol,
                                   'sha256': hashlib.sha256(core).hexdigest()}
 

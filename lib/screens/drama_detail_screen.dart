@@ -79,16 +79,26 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
     final List<SeasonInfo> seasons = detail?.seasons ?? const <SeasonInfo>[];
     final bool showSeasons =
         detail != null && detail.isMultiSeason && seasons.isNotEmpty;
-    final history = ref.watch(historyProvider).value ?? const <WatchSnapshot>[];
-    int seasonIndex = _seasonIndex;
-    if (showSeasons && (seasonIndex < 0 || seasonIndex >= seasons.length)) {
-      final latest = history.where(
-        (entry) => seasons.any((season) => season.seriesId == entry.seriesId),
-      ).firstOrNull;
-      seasonIndex = latest == null
-          ? seasons.indexOf(detail.currentSeason ?? seasons.first)
-          : seasons.indexWhere((season) => season.seriesId == latest.seriesId);
-    }
+    // 详情只使用最近观看的季和集号。进度每 5 秒落盘，但同一集内的秒数
+    // 变化无需重建封面、推荐和分集列表。手动选季后只跟随选中季的记录。
+    final manual = _seasonIndex;
+    final (seasonIndex, lastEpisode) = ref.watch(
+      historyProvider.select((history) {
+        final items = history.value ?? const <WatchSnapshot>[];
+        if (showSeasons && (manual < 0 || manual >= seasons.length)) {
+          for (final item in items) {
+            final index = seasons.indexWhere((s) => s.seriesId == item.seriesId);
+            if (index >= 0) return (index, item.lastEpisodeNumber);
+          }
+          return (seasons.indexOf(detail.currentSeason ?? seasons.first), null);
+        }
+        final id = showSeasons ? seasons[manual].seriesId : drama.id;
+        for (final item in items) {
+          if (item.seriesId == id) return (manual, item.lastEpisodeNumber);
+        }
+        return (manual, null);
+      }),
+    );
 
     // 真实分集：多季剧按选中季的 seriesId 拉取，其余情况用剧 id；
     // 加载失败时回退到剧本身的集数字段。
@@ -96,11 +106,13 @@ class _DramaDetailScreenState extends ConsumerState<DramaDetailScreen> {
         showSeasons ? seasons[seasonIndex].seriesId : drama.id;
     final AsyncValue<List<EpisodeInfo>> episodesAsync =
         ref.watch(episodesProvider(episodesSeriesId));
-    final seen = history.where((entry) => entry.seriesId == episodesSeriesId).firstOrNull;
-    final episodeCount = showSeasons ? seasons[seasonIndex].episodeCount : drama.episodes;
+    final episodeCount = showSeasons
+        ? seasons[seasonIndex].episodeCount
+        : drama.episodes;
     final int episode = _selectedEpisode ??
-        (seen != null && seen.lastEpisodeNumber >= 1 &&
-                seen.lastEpisodeNumber <= episodeCount ? seen.lastEpisodeNumber : 1);
+        (lastEpisode != null && lastEpisode >= 1 && lastEpisode <= episodeCount
+            ? lastEpisode
+            : 1);
     // 收藏态与追剧页共用同一 store，状态天然联动。
     final bool isFavorite = ref.watch(isFavoriteProvider(drama.id));
     final double screenWidth = MediaQuery.sizeOf(context).width;
