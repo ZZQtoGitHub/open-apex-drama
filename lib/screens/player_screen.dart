@@ -1697,13 +1697,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 探针先于播放器释放：日志的时间线停在真正释放的这一路。
     _probe?.release();
     _probe = null;
-    // 先同步发出停止命令（立即静音），再销毁；media_kit 的 dispose 是
-    // 异步释放 native 资源，直接 dispose 偶尔会残留音频线程出声。
-    try {
-      _player?.stop();
-    } catch (_) {}
-    _player?.dispose();
+    // 原生播放器释放时会自行停播，并取消未收到回执的命令。
+    // 不在这里另发 stop，也不阻塞退场等待原生资源释放。
+    final Player? player = _player;
+    if (player != null) {
+      unawaited(_releasePlayer(player));
+    }
     super.dispose();
+  }
+
+  Future<void> _releasePlayer(Player player) async {
+    try {
+      await player.dispose();
+    } catch (_) {
+      debugPrint('[player] 退出播放页时释放播放器失败');
+    }
   }
 
   /// 挂「本集播完」监听；切集 / 提升预加载播放器时复用。
@@ -2680,7 +2688,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   /// 停播并吞掉异常：[Player.stop] 是异步的，退页过程中播放器可能正被切档
-  /// 重建销毁；失败也不阻塞退页，dispose 还会再停一次。
+  /// 重建销毁；失败也不阻塞退页，播放器释放时还会自行停播。
   Future<void> _stopPlayback() async {
     try {
       await _player?.stop();
