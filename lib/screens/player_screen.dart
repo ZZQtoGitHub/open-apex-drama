@@ -1763,9 +1763,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (position <= Duration.zero || position == _errorPosition) {
       return;
     }
+    // 回拖也能让画面恢复，但不能仅凭一次后退重新获得自动重试额度。
+    if (position > (_errorPosition ?? Duration.zero)) _recovery.reset();
     _errorPosition = null;
     _health.reset();
-    _recovery.reset();
     setState(() {
       _error = null;
     });
@@ -1884,12 +1885,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// [stream] 指定要播放的清晰度档位（切清晰度时传入）；
   /// [resumeFrom] 打开后回跳的进度（切清晰度时保持原位置）；
   /// [playWhenReady] 为 false 时打开后保持暂停；
-  /// [isQualitySwitch] 标记本次启动来自切档，失败时走专属兜底。
+  /// [isQualitySwitch] 标记本次启动来自切档，失败时走专属兜底；
+  /// [isRecovery] 表示本次为自动恢复，不能重新获得备用地址和重解析额度。
   Future<void> _boot({
     StreamInfo? stream,
     Duration resumeFrom = Duration.zero,
     bool playWhenReady = true,
     bool isQualitySwitch = false,
+    bool isRecovery = false,
     bool androidAutoAdvance = false,
     PlaybackBundle? directRetryBundle,
     String? forcedUrl,
@@ -1976,8 +1979,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       _episode = episode.number;
       _resolvedEpisodeId = episode.id;
-      // 换集/换档是新的恢复会话：备用地址与重解析各重新获得一次机会。
-      _recovery.reset();
+      // 换集、用户换档或手动重试是新会话；自动重开只重置停滞计时，
+      // 否则每次失败都会重新获得备用地址 / 重解析额度，永远到不了 stop。
+      if (!isRecovery && directRetryBundle == null) _recovery.reset();
       _health.reset();
 
       // 优先复用相邻集预解析结果：解析额度是限量的，切集不再重复请求。
@@ -2421,6 +2425,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           'episode': _resolvedEpisodeId,
         });
         await _boot(
+          isRecovery: true,
           forcedUrl: stream.backupUrl,
           stream: _currentStream,
           resumeFrom: resumeFrom,
@@ -2460,6 +2465,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       ref.read(playbackRepositoryProvider).invalidate(_resolvedEpisodeId);
     }
     return _boot(
+      isRecovery: true,
       stream: stream,
       resumeFrom: resumeFrom,
       playWhenReady: playWhenReady,
@@ -4610,6 +4616,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _cancelNextHead();
     // 旧主播放器的探针随它一起结束，这一路从现在起是新的主播放器。
     _releaseProbe();
+    _health.reset();
+    _recovery.reset();
     _probe = promoted;
     promoted?.setRole(PlayerRole.main);
     promoted?.note('player_preload_promote', <String, Object>{
@@ -5593,8 +5601,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       // 保留画面，不该出现"正在加载一集"的观感。
                       if (_loading && !_autoAdvanceTransition)
                         const _CenteredStatus(loading: true),
-                      if (_error != null)
-                        _CenteredStatus(message: _error!, onRetry: _boot),
                       // 后台编译提示：非阻塞、不拦截点击，避开顶栏控制区。
                       if (_srCompilingShader != null &&
                           !_loading &&
@@ -5881,6 +5887,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                           ),
                         ),
                       ),
+                      // 让错误提示位于控制层上方，避免渐变遮罩挡住重试按钮。
+                      if (_error != null)
+                        _CenteredStatus(message: _error!, onRetry: _boot),
                       // 竖屏播放横屏片源：黑边里的「全屏」快捷入口，水平居中。
                       // 刻意放在控制层外面——它不随控制层自动隐藏，
                       // 否则画面一暗用户就没机会发现这个入口。
