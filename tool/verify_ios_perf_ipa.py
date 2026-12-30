@@ -12,13 +12,17 @@ import zipfile
 from verify_darwin_video_plugin import check_ios
 
 
-def check_macho(stream):
+def _check_thin_macho(stream, binary_size, expected_subtype=None):
     header = stream.read(32)
     if len(header) != 32 or header[:4] != b'\xcf\xfa\xed\xfe':
         raise ValueError('Expected a thin little-endian Mach-O 64 binary')
-    _, cpu, _, _, commands, size, _, _ = struct.unpack('<8I', header)
+    _, cpu, subtype, _, commands, size, _, _ = struct.unpack('<8I', header)
     if cpu != 0x0100000c or size > 1024 * 1024 or commands > size // 8:
         raise ValueError('Expected ARM64 with bounded load commands')
+    if expected_subtype is not None and subtype != expected_subtype:
+        raise ValueError('Universal architecture does not match its Mach-O slice')
+    if 32 + size > binary_size:
+        raise ValueError('Load commands extend beyond the Mach-O slice')
     data = stream.read(size)
     if len(data) != size:
         raise ValueError('Truncated Mach-O load commands')
@@ -47,6 +51,59 @@ def check_macho(stream):
     return signed
 
 
+def check_macho(stream, binary_size=None):
+    # Flutter's device framework can retain a universal header even when it
+    # contains only ARM64. Inspect every slice; never just trust the outer CPU.
+    if binary_size is None:
+        stream.seek(0, 2)
+        binary_size = stream.tell()
+    stream.seek(0)
+    magic = stream.read(4)
+    if magic == b'\xcf\xfa\xed\xfe':
+        stream.seek(0)
+        return _check_thin_macho(stream, binary_size)
+    formats = {b'\xca\xfe\xba\xbe': ('>', False), b'\xbe\xba\xfe\xca': ('<', False),
+               b'\xca\xfe\xba\xbf': ('>', True), b'\xbf\xba\xfe\xca': ('<', True)}
+    if magic not in formats:
+        raise ValueError(f'Unsupported Mach-O magic: {magic.hex()}')
+    endian, wide = formats[magic]
+    count_data = stream.read(4)
+    if len(count_data) != 4:
+        raise ValueError('Truncated universal Mach-O header')
+    count = struct.unpack(endian + 'I', count_data)[0]
+    if not 1 <= count <= 16:
+        raise ValueError('Invalid universal architecture count')
+    entry_size = 32 if wide else 20
+    table_end = 8 + count * entry_size
+    table = stream.read(count * entry_size)
+    if len(table) != count * entry_size:
+        raise ValueError('Truncated universal architecture table')
+    slices = []
+    subtypes = set()
+    for index in range(count):
+        fields = struct.unpack_from(endian + ('IIQQII' if wide else 'IIIII'),
+                                    table, index * entry_size)
+        cpu, subtype, offset, length, alignment = fields[:5]
+        if cpu != 0x0100000c or subtype in subtypes:
+            raise ValueError('Expected unique ARM64 universal slices')
+        if wide and fields[5] != 0:
+            raise ValueError('Invalid universal reserved field')
+        if (alignment > 31 or offset < table_end or offset % (1 << alignment)
+                or length < 32 or offset + length > binary_size):
+            raise ValueError('Invalid universal slice bounds or alignment')
+        if any(offset < start + size and start < offset + length
+               for start, size, _ in slices):
+            raise ValueError('Overlapping universal slices')
+        slices.append((offset, length, subtype))
+        subtypes.add(subtype)
+    signed = False
+    for offset, length, subtype in slices:
+        stream.seek(offset)
+        slice_signed = _check_thin_macho(stream, length, subtype)
+        signed = signed or slice_signed
+    return signed
+
+
 def inspect(path):
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
@@ -68,7 +125,10 @@ def inspect(path):
             raise ValueError('Expected an unsigned main application')
         for executable in ('Runner', 'Frameworks/App.framework/App', 'Frameworks/Flutter.framework/Flutter'):
             with archive.open(root + executable) as stream:
-                signed = check_macho(stream)
+                try:
+                    signed = check_macho(stream, archive.getinfo(root + executable).file_size)
+                except ValueError as error:
+                    raise ValueError(f'{executable}: {error}') from error
             if executable == 'Runner' and signed:
                 raise ValueError('Main executable contains a code signature')
         problems = check_ios(archive)
