@@ -60,6 +60,8 @@ class DownloadTask {
 
   final HttpClient Function()? _clientFactory;
 
+  // 同一任务的每个分块都必须属于同一份资源长度。
+  int? _rangeTotal;
   bool _cancelled = false;
   bool _ran = false;
 
@@ -99,8 +101,8 @@ class DownloadTask {
         rethrow;
       }
       return done;
-    } on DownloadCancelled {
-      // 取消不留半成品，避免残留被扫描成进行中的任务。
+    } catch (_) {
+      // 校验失败和取消都不发布文件。写端已关闭，此时可以清理半成品。
       try {
         await partFile.delete();
       } catch (_) {}
@@ -141,7 +143,7 @@ class DownloadTask {
     }
   }
 
-  /// 明文流：逐块 GET（带 Range 从 0 开始，拿到 Content-Range 报总长）。
+  /// 明文流：请求从 0 到文件末尾，兼容服务端忽略 Range 直接返回整包。
   Future<void> _runPlain(
     HttpClient client,
     List<Uri> candidates,
@@ -152,13 +154,15 @@ class DownloadTask {
       int received = 0;
       int total = 0;
       try {
-        // 边下边写流式响应；主地址断流时不重试已写部分（半成品会留下，
-        // 由调用方清理），直接上抛让用户重下。
+        // 主地址断流时不拼接备用源的内容，失败由 run 清理半成品。
         await for (final List<int> chunk
             in _openStream(client, candidates, (int t) {
           total = t;
         })) {
           _checkCancelled();
+          if (total > 0 && chunk.length > total - received) {
+            throw const HttpException('视频数据超出声明长度');
+          }
           out.add(chunk);
           received += chunk.length;
           onProgress?.call(DownloadProgress(bytes: received, total: total));
@@ -169,6 +173,11 @@ class DownloadTask {
       } catch (error) {
         // 与加密路径的错误文案保持一致，不把 HttpException 原文甩给用户。
         throw DownloadUnsupported('无法连接视频服务器：$error');
+      }
+      // bytes=0- 要求完整视频。206 可能只返回前缀就正常结束；无总长的
+      // 整包 200 仍可用，但至少要实际收到内容，不能把空文件发布为成品。
+      if (received == 0 || (total > 0 && received != total)) {
+        throw const DownloadUnsupported('视频数据不完整，请重新下载');
       }
     } finally {
       await out.close();
@@ -182,30 +191,37 @@ class DownloadTask {
   ) async* {
     Object? failure;
     for (final Uri uri in candidates) {
+      final HttpClientResponse response;
       try {
-        final HttpClientResponse response = await _request(
-          client, uri, 'bytes=0-');
-        if (response.statusCode != HttpStatus.partialContent &&
-            response.statusCode != HttpStatus.ok) {
+        response = await _request(client, uri, 'bytes=0-');
+        if (response.statusCode == HttpStatus.partialContent) {
+          final range = _validatedRange(response, 0, null);
+          if (range == null) {
+            await response.listen((_) {}).cancel();
+            throw const HttpException('视频服务器未返回完整范围');
+          }
+          onTotal(range.total);
+        } else if (response.statusCode == HttpStatus.ok) {
+          // 200 是整份资源，Content-Length 是全长，不是 Range 偏移。
+          if (response.contentLength == 0) {
+            await response.listen((_) {}).cancel();
+            throw const HttpException('视频服务器返回了空数据');
+          }
+          onTotal(response.contentLength > 0 ? response.contentLength : 0);
+        } else {
           final int status = response.statusCode;
           await response.listen((_) {}).cancel();
           throw HttpException('HTTP $status', uri: uri);
         }
-        final String? range = response.headers.value(HttpHeaders.contentRangeHeader);
-        if (range != null) {
-          final int slash = range.lastIndexOf('/');
-          final int? total = slash < 0 ? null : int.tryParse(range.substring(slash + 1));
-          if (total != null) {
-            onTotal(total);
-          }
-        }
-        yield* response;
-        return;
       } on DownloadCancelled {
         rethrow;
       } catch (error) {
         failure = error;
+        continue;
       }
+      // 一旦开始写正文，断流必须整次失败，不能把备用源从头拼在后面。
+      yield* response;
+      return;
     }
     throw DownloadUnsupported('无法连接视频服务器：$failure');
   }
@@ -241,12 +257,24 @@ class DownloadTask {
           await response.listen((_) {}).cancel();
           throw HttpException('HTTP $status', uri: uri);
         }
+        final range = _validatedRange(response, start, end);
+        if (range == null || (_rangeTotal != null && range.total != _rangeTotal)) {
+          await response.listen((_) {}).cancel();
+          throw const HttpException('视频服务器返回的范围或总长不符');
+        }
         final BytesBuilder buffer = BytesBuilder(copy: true);
         await for (final List<int> chunk in response) {
           _checkCancelled();
+          if (buffer.length + chunk.length > range.length) {
+            throw HttpException('视频服务器返回的数据超出了请求范围', uri: uri);
+          }
           buffer.add(chunk);
         }
-        final int total = _totalOf(response) ?? end + 1;
+        if (buffer.length != range.length) {
+          throw const HttpException('视频服务器返回的数据不完整');
+        }
+        final int total = range.total;
+        _rangeTotal ??= total;
         return RangeChunk(buffer.takeBytes(), total);
       } on DownloadCancelled {
         rethrow;
@@ -257,19 +285,41 @@ class DownloadTask {
     throw DownloadUnsupported('无法连接视频服务器：$failure');
   }
 
-  static int? _totalOf(HttpClientResponse response) {
-    final String? range =
-        response.headers.value(HttpHeaders.contentRangeHeader);
-    if (range != null) {
-      final int slash = range.lastIndexOf('/');
-      if (slash >= 0) {
-        final int? total = int.tryParse(range.substring(slash + 1));
-        if (total != null) {
-          return total;
-        }
-      }
+  static final RegExp _contentRange = RegExp(
+    r'^bytes[ \t]+([0-9]+)-([0-9]+)/([0-9]+)$',
+    caseSensitive: false,
+  );
+
+  /// 206 的 Content-Length 只描述当前段，不能替代 Content-Range 的全长。
+  /// 开放尾端（明文）和超出文件的探测窗口均应精确返回到文件末尾。
+  static ({int total, int length})? _validatedRange(
+    HttpClientResponse response,
+    int start,
+    int? requestedEnd,
+  ) {
+    final List<String>? values = response.headers[HttpHeaders.contentRangeHeader];
+    if (values == null || values.length != 1) {
+      return null;
     }
-    return response.contentLength >= 0 ? response.contentLength : null;
+    final RegExpMatch? match = _contentRange.firstMatch(values.single.trim());
+    if (match == null || int.tryParse(match[1]!) != start) {
+      return null;
+    }
+    final int? total = int.tryParse(match[3]!);
+    if (total == null || total <= start) {
+      return null;
+    }
+    final int end = requestedEnd == null || requestedEnd >= total
+        ? total - 1
+        : requestedEnd;
+    if (end < start || int.tryParse(match[2]!) != end) {
+      return null;
+    }
+    final int length = end - start + 1;
+    if (response.contentLength >= 0 && response.contentLength != length) {
+      return null;
+    }
+    return (total: total, length: length);
   }
 
   void _checkCancelled() {
