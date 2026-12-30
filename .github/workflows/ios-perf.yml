@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/ios-perf.yml'
       - 'tool/verify_ios_perf_ipa.py'
+      - 'ios/**'
   workflow_dispatch:
 
 permissions:
