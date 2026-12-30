@@ -266,6 +266,52 @@ void main() {
     expect(next.opens, hasLength(2), reason: '接管后 completed 仍应能触发连播');
   });
 
+  testWidgets('报错前底层停播归零，备用流恢复最近位置；再报错尊重回拖', (tester) async {
+    final repo = _RecoveryRepository(backup: 'https://cdn.example/backup.mp4');
+    final player = await pumpStream(tester, repo);
+    const first = Duration(seconds: 45);
+    player.tickPosition(first);
+    await tester.pump();
+    await player.stop();
+    await tester.pump();
+    player.fail();
+    await settleOpen(tester);
+    expect(player.opens.last, 'open:${repo.backup}');
+    expect(player.state.position, first);
+    expect(player.state.playing, isTrue);
+
+    const back = Duration(seconds: 17);
+    player.tickPosition(back);
+    await tester.pump();
+    player.fail();
+    await settleOpen(tester);
+    expect(player.opens, hasLength(3));
+    expect(player.calls.where((c) => c.startsWith('seek:')), [
+      'seek:$first',
+      'seek:$back',
+    ]);
+    expect(player.state.position, back);
+    expect(player.state.playing, isTrue);
+  });
+
+  testWidgets('用户主动暂停后出错，重开不抢播且仍停在原位置', (tester) async {
+    final previous = portraitControlsModeNotifier.value;
+    addTearDown(() => portraitControlsModeNotifier.value = previous);
+    portraitControlsModeNotifier.value = PortraitControlsMode.pauseWithControls;
+    final player = await pumpStream(tester, _RecoveryRepository());
+    const position = Duration(seconds: 32);
+    player.tickPosition(position);
+    await tester.pump();
+    await tester.tapAt(const Offset(200, 260));
+    await tester.pump(const Duration(milliseconds: 420));
+    expect(player.state.playing, isFalse);
+    player.fail();
+    await settleOpen(tester);
+    expect(player.opens, hasLength(2));
+    expect(player.state.position, position);
+    expect(player.state.playing, isFalse);
+  });
+
   testWidgets('在线流已停止播放且未缓冲时，同轮连续 error 只恢复一次', (tester) async {
     final repo = _RecoveryRepository();
     final player = await pumpStream(tester, repo);
