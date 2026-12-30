@@ -383,6 +383,8 @@ class SdkCatalogRepository implements CatalogRepository {
   final Map<String, Future<SeriesDetailData>> _detailInFlight =
       <String, Future<SeriesDetailData>>{};
   final Map<String, _CachedFeed> _kindFeedCache = <String, _CachedFeed>{};
+  final Map<String, Future<List<Drama>>> _poolInFlight =
+      <String, Future<List<Drama>>>{};
 
   @override
   Future<SeriesDetailData> seriesDetail(String seriesId) {
@@ -487,6 +489,20 @@ class SdkCatalogRepository implements CatalogRepository {
     if (cached != null && cached.isFresh) {
       return cached.items;
     }
+    // 不同剧的详情可以同时加载；相同类型只需要一条串行翻页链。
+    return _dedupe(
+      _poolInFlight,
+      kind,
+      () => _fetchPool(client, kind, channel, cached),
+    );
+  }
+
+  Future<List<Drama>> _fetchPool(
+    OpenhongguoClient client,
+    String kind,
+    String channel,
+    _CachedFeed? cached,
+  ) async {
     final List<Drama> pool = <Drama>[];
     String cursor = '';
     for (int page = 0; page < _recommendPoolPages; page++) {
