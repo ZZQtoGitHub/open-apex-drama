@@ -77,6 +77,36 @@ void main() {
 
   Finder progressBar() => find.byKey(const Key('player-progress-bar'));
 
+  testWidgets('控制栏隐藏时进度事件不重建时间行，显示时同步到最新位置', (tester) async {
+    await pumpPlayer(tester);
+    final player = created.single;
+    await player.play();
+    player.tickPosition(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    double opacity() => tester
+        .widget<AnimatedOpacity>(find.byKey(const Key('player-controls')))
+        .opacity;
+    expect(opacity(), 0);
+    final timeline = find
+        .ancestor(of: progressBar(), matching: find.byType(Row))
+        .first;
+    final frozen = tester.widget(timeline);
+    for (int i = 1; i <= 120; i++) {
+      player.tickPosition(Duration(milliseconds: 1000 + i * 250));
+      await tester.pump();
+      await tester.pump();
+      expect(tester.widget(timeline), same(frozen));
+    }
+    await tester.tapAt(tester.getCenter(find.byType(PlayerScreen)));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    expect(opacity(), 1);
+    expect(find.text('00:31'), findsOneWidget);
+    expect(player.state.playing, isTrue);
+  });
+
   for (final bool portrait in <bool>[true, false]) {
     testWidgets('${portrait ? '竖屏选集' : '横屏下一集'}不随进度重建，时间与百分比跟随位置和时长', (
       WidgetTester tester,

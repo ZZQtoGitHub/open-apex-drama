@@ -130,6 +130,8 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   bool _scheduledCurrent = false;
   bool _autoplayAllowed = false;
   int? _preloadingToken;
+  Timer? _backgroundTrim;
+  Timer? _pressureCooldown;
   Future<void> _audioCommands = Future<void>.value();
 
   /// 全屏播放页压在本页之上。`active` 只反映底部 Tab：播放页是盖在同一个
@@ -253,6 +255,8 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
 
   @override
   void dispose() {
+    _backgroundTrim?.cancel();
+    _pressureCooldown?.cancel();
     routeObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
     for (final FocusNode node in _actionNodes.values) {
@@ -382,6 +386,35 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     _releaseFeedPlayers();
   }
 
+  // Do not invalidate the current open: preloading starts only after the
+  // current player is ready. Invalidate its speculative successor, including
+  // a network request that hasn't created a player yet.
+  void _dropStandby() {
+    if (_loading || (_next == null && _preloadingToken != _loadToken)) return;
+    _loadToken++;
+    final standby = _next;
+    if (standby == null) return;
+    setState(() => _next = null);
+    standby.cancel();
+    unawaited(_retire(standby));
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    // 开流尚未完成时也要抑制后续自动预热；用户主动翻页不受影响。
+    _pressureCooldown?.cancel();
+    _pressureCooldown = Timer(
+      const Duration(seconds: 30),
+      () => _pressureCooldown = null,
+    );
+    if (!widget.active && _current != null) {
+      _releaseFeedPlayers();
+    } else {
+      _dropStandby();
+    }
+  }
+
   /// 退到后台 / 回到桌面时立即停播。
   ///
   /// 之前只处理了"被别的页面盖住"，用户按遥控器退回桌面时 App 只是进入
@@ -403,8 +436,15 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       }
       _appResumed = false;
       unawaited(_current?.player.pause());
+      if (defaultTargetPlatform == TargetPlatform.android &&
+          (state == AppLifecycleState.hidden ||
+              state == AppLifecycleState.paused)) {
+        _backgroundTrim ??= Timer(const Duration(seconds: 8), _dropStandby);
+      }
       return;
     }
+    _backgroundTrim?.cancel();
+    _backgroundTrim = null;
     final bool wasResumed = _appResumed;
     final bool shouldResume = _resumeOnForeground;
     _appResumed = true;
@@ -652,6 +692,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   Future<void> _preloadNext() async {
     if (!_canPlay ||
         !_autoplayAllowed ||
+        _pressureCooldown != null ||
         _loading ||
         _preloadingToken == _loadToken) {
       return;

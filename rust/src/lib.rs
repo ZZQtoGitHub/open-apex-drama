@@ -1,7 +1,22 @@
 //! Stateful danmaku layout. The caller owns both the state and the batch;
 //! there are no global playback sessions, heap allocations or retained pointers.
 
-use std::{mem, slice};
+#![cfg_attr(all(target_os = "android", not(test)), no_std)]
+
+use core::{mem, slice};
+
+// The Android cdylib uses only caller-owned slices. Keep the abort-on-panic
+// contract without shipping std's formatting, I/O and backtrace runtime.
+#[cfg(all(target_os = "android", not(test)))]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    #[link(name = "c")]
+    extern "C" {
+        fn abort() -> !;
+    }
+    // SAFETY: Android libc exposes abort() without arguments; it never returns.
+    unsafe { abort() }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

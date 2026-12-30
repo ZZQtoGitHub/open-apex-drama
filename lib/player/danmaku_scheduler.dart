@@ -4,8 +4,7 @@ import 'package:ffi/ffi.dart';
 
 typedef MeasuredCue = ({int offsetMs, double width});
 
-/// One instance per layout, never per frame. A bounded batch lets Flutter
-/// dispose dropped TextPainters without retaining an entire episode of them.
+/// One instance per timeline. Only advance it when new cues become due.
 abstract class DanmakuScheduler {
   static const int batchSize = 64;
   static const bool rustEnabled = bool.fromEnvironment('APEX_RUST');
@@ -43,6 +42,29 @@ abstract class DanmakuScheduler {
 
   List<int> _assign(List<MeasuredCue> cues);
 
+  MeasuredCue? _previous(int lane);
+
+  bool _free(int lane, int atMs) {
+    final previous = _previous(lane);
+    if (previous == null) return true;
+    final wait = fixed
+        ? travelMs
+        : (previous.width + 24) * travelMs / (viewport + previous.width);
+    return atMs - previous.offsetMs >= wait;
+  }
+
+  /// Availability depends only on the previous occupant, not on the new
+  /// string. If k lanes are free now, the next k chronological inputs cannot
+  /// exhaust them before their turn. Never measure a known overflow cue.
+  int freeLanesAt(int atMs) {
+    if (_disposed) throw StateError('Disposed danmaku scheduler');
+    int free = 0;
+    for (int i = 0; i < lanes; i++) {
+      if (_free(i, atMs)) free++;
+    }
+    return free;
+  }
+
   void dispose() {
     if (_disposed) return;
     _disposed = true;
@@ -61,20 +83,14 @@ class _DartScheduler extends DanmakuScheduler {
   final List<MeasuredCue?> _last;
 
   @override
+  MeasuredCue? _previous(int lane) => _last[lane];
+
+  @override
   List<int> _assign(List<MeasuredCue> cues) => cues
       .map((cue) {
         if (!cue.width.isFinite || cue.width <= 0) return -1;
         for (int i = 0; i < lanes; i++) {
-          final previous = _last[i];
-          if (previous != null) {
-            final elapsed = cue.offsetMs - previous.offsetMs;
-            final wait = fixed
-                ? travelMs
-                : (previous.width + 24) *
-                      travelMs /
-                      (viewport + previous.width);
-            if (elapsed < wait) continue;
-          }
+          if (!_free(i, cue.offsetMs)) continue;
           _last[i] = cue;
           return i;
         }
@@ -126,6 +142,12 @@ class _RustScheduler extends DanmakuScheduler {
   static final _Schedule _schedule = DynamicLibrary.open(_library)
       .lookupFunction<_NativeSchedule, _Schedule>('apex_danmaku_schedule_v1');
   final Pointer<_Row> _rows;
+
+  @override
+  MeasuredCue? _previous(int lane) {
+    final row = _rows[lane];
+    return row.width > 0 ? (offsetMs: row.offsetMs, width: row.width) : null;
+  }
 
   @override
   List<int> _assign(List<MeasuredCue> cues) {

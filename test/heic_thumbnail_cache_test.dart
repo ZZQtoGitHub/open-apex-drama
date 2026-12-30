@@ -103,6 +103,36 @@ class _ThrowingClearCache extends HeicThumbnailCache {
 
 void main() {
   group('HeicThumbnailCache', () {
+    test('内存压力丢弃缓存引用，但不取消在途显示、不清磁盘也不回填旧请求', () async {
+      final dir = _tempDir();
+      final cacheDir = Directory('${dir.path}/thumbs');
+      final source = await _sourceFile(dir, 'test.heic');
+      final gate = Completer<Uint8List>();
+      int calls = 0;
+      final cache = HeicThumbnailCache(
+        decoder: (_, _) {
+          calls++;
+          return gate.future;
+        },
+        directoryProvider: () async => cacheDir,
+        platformCheck: () => true,
+      );
+      final pending = cache.load(source, 320);
+      await _waitUntil(() => calls == 1);
+      cache.trimMemory();
+      final result = _bytes(1);
+      gate.complete(result);
+      expect(await pending, same(result));
+      final cold = await cache.load(source, 320);
+      expect(cold, result);
+      expect(cold, isNot(same(result)));
+      expect(await cache.load(source, 320), same(cold));
+      cache.trimMemory();
+      expect(await cache.load(source, 320), isNot(same(cold)));
+      expect(_cachedFiles(cacheDir), hasLength(1));
+      expect(calls, 1);
+    });
+
     test('解码一次后命中内存与磁盘缓存', () async {
       final Directory dir = _tempDir();
       final Directory cacheDir = Directory('${dir.path}/thumbs');

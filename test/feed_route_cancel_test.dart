@@ -78,6 +78,81 @@ void main() {
       .where((FakePlatformPlayer p) => p.state.playing && !p.disposed)
       .toList(growable: false);
 
+  test('Android 预览缩减双路缓冲预算，不动正片和其他平台', () {
+    int bytes(PlayerEntry entry, TargetPlatform platform) =>
+        playbackConfiguration(entry, platform).bufferSize;
+    expect(
+      bytes(PlayerEntry.watchFeed, TargetPlatform.android),
+      12 * 1024 * 1024,
+    );
+    expect(
+      bytes(PlayerEntry.playerScreen, TargetPlatform.android),
+      32 * 1024 * 1024,
+    );
+    expect(bytes(PlayerEntry.watchFeed, TargetPlatform.iOS), 32 * 1024 * 1024);
+  });
+
+  testWidgets('内存压力只回收静音备用路，翻页仍可开流且不重叠出声', (tester) async {
+    await pumpFeed(tester);
+    await settle(tester);
+    final main = audible().single;
+    expect(created, hasLength(2));
+    final standby = created.singleWhere((p) => p != main);
+    tester.binding.handleMemoryPressure();
+    await settle(tester);
+    expect(standby.disposed, isTrue);
+    expect(audible(), [main]);
+    expect(created, hasLength(2));
+    await tester.fling(find.byType(PageView), const Offset(0, -720), 1800);
+    await settle(tester);
+    expect(main.disposed, isTrue);
+    expect(audible(), hasLength(1));
+    expect(created.where((p) => !p.disposed), hasLength(1));
+    await tester.pump(const Duration(seconds: 31));
+    await tester.fling(find.byType(PageView), const Offset(0, -720), 1800);
+    await settle(tester);
+    expect(audible(), hasLength(1));
+    expect(created.where((p) => !p.disposed), hasLength(2));
+  });
+
+  testWidgets('主路解析中收到压力告警，主路完成后不立即预热', (tester) async {
+    await pumpFeed(tester);
+    for (int i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(created, isEmpty);
+    tester.binding.handleMemoryPressure();
+    await settle(tester);
+    expect(created, hasLength(1));
+    expect(audible(), [created.single]);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('短暂退后台不重开，持续后台释放备用路，回来只补一路', (tester) async {
+    await pumpFeed(tester);
+    await settle(tester);
+    final main = audible().single;
+    final standby = created.singleWhere((p) => p != main);
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    addTearDown(() => lifecycle(AppLifecycleState.resumed));
+    lifecycle(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 6));
+    lifecycle(AppLifecycleState.resumed);
+    await settle(tester);
+    expect(standby.disposed, isFalse);
+    expect(created, hasLength(2));
+    lifecycle(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 9));
+    await tester.pump();
+    expect(standby.disposed, isTrue);
+    expect(main.disposed, isFalse);
+    expect(audible(), isEmpty);
+    lifecycle(AppLifecycleState.resumed);
+    await settle(tester);
+    expect(audible(), [main]);
+    expect(created, hasLength(3));
+  });
+
   testWidgets('定时关闭返回后，点画面仍能重新开始（取消链不卡死加载态）', (
     WidgetTester tester,
   ) async {

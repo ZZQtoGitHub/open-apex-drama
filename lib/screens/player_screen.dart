@@ -225,7 +225,7 @@ class _AutoHideSlot {
 }
 
 class _PlayerScreenState extends ConsumerState<PlayerScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   // media_kit 依赖原生库；纯 Dart 环境（如 widget 测试）初始化会抛错，
   // 因此构建失败时降级为「仅 UI」而不是崩溃。
   Player? _player;
@@ -308,6 +308,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   StreamInfo? _preloadStream;
   bool _preloading = false;
   int _preloadGeneration = 0;
+  Timer? _backgroundTrim;
+  Timer? _pressureCooldown;
 
   /// 预加载失败过的集号：失败后在当前集内不再反复重试。
   int? _preloadFailedEpisode;
@@ -1321,12 +1323,34 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  void _releaseStandby() {
+    _cancelNextHead();
+    final attached = _preloadController != null;
+    _disposePreload();
+    if (attached) setState(() {});
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    _releaseStandby();
+    // 别在下一次进度回调中刚释放就重新申请第二路解码器。
+    _pressureCooldown?.cancel();
+    _pressureCooldown = Timer(
+      const Duration(seconds: 30),
+      () => _pressureCooldown = null,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _history = ref.read(historyProvider.notifier);
     _lifecycle = AppLifecycleListener(
       onShow: () {
+        _backgroundTrim?.cancel();
+        _backgroundTrim = null;
         if (_controlsLocked) {
           _cancelControlsHide();
           _pendingControlsReveal?.cancel();
@@ -1342,6 +1366,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       // 息屏 / 最小化：落盘失败只记日志，不能反过来打断应用生命周期回调。
       onHide: () {
         _cancelNextHead();
+        if (defaultTargetPlatform == TargetPlatform.android) {
+          _backgroundTrim ??= Timer(const Duration(seconds: 8), _releaseStandby);
+        }
         _persistProgressSafe();
       },
       // 关窗请求必须等落盘完成，但落盘失败也绝不能取消退出。
@@ -1656,6 +1683,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 必须最先释放生命周期监听：后续 _player.dispose() 之后若还有
     // onHide 回调进来，_persistProgress 读到已销毁的 player 会抛。
     _lifecycle.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    _backgroundTrim?.cancel();
+    _pressureCooldown?.cancel();
     _cancelUnlockHide();
     _pendingTapTimer?.cancel();
     _directInputDedupeTimer?.cancel();
@@ -4340,6 +4370,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _maybePrefetchAndroidHead(Player player, Duration position) {
     if (defaultTargetPlatform != TargetPlatform.android ||
+        _pressureCooldown != null ||
         _controller == null ||
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
         _headPrefetchAttempted ||
@@ -4398,7 +4429,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 临近片尾时预加载下一集：只建第二路播放器、静音暂停在首帧。
   void _maybePreloadNext(Duration position) {
-    if (!_seamlessPreloadEnabled) {
+    if (!_seamlessPreloadEnabled || _pressureCooldown != null) {
       return;
     }
     // macOS 窗口不在前台时无 VSync 帧回调，media_kit_video 的 VideoController
@@ -5830,7 +5861,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                               // 预加载期间总时长可能已经发出，切集时重读新播放器状态。
                                               key: ObjectKey(_player),
                                               player: _player!,
-                                              position: _danmakuClock,
+                                              // 保留焦点和手势，只断开隐藏进度条的位置监听。
+                                              position: showControls
+                                                  ? _danmakuClock
+                                                  : AlwaysStoppedAnimation(
+                                                      _danmakuClock.value,
+                                                    ),
                                               onTogglePlay: _togglePlay,
                                               playFocusNode: _playButtonFocus,
                                               onSeek: _seekToFraction,
@@ -6863,7 +6899,7 @@ class _PlaybackProgress extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        _buildTimeline(),
+        RepaintBoundary(child: _buildTimeline()),
         const SizedBox(height: 2),
         // 移动端竖屏：进度条下方一行选集入口，点开选集面板。
         // 侧栏的选集已移除，这里是竖屏唯一的选集入口，所以只有

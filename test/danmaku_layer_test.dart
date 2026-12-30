@@ -1,10 +1,200 @@
 import 'package:apexduanju/app_state/danmaku_prefs.dart';
 import 'package:apexduanju/models/danmaku_cue.dart';
+import 'package:apexduanju/player/danmaku_scheduler.dart';
 import 'package:apexduanju/widgets/danmaku_layer.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final area in DanmakuArea.values) {
+    testWidgets('窗口与全量排轨一致，跳转和回拖不重排历史：$area', (tester) async {
+      final position = ValueNotifier(Duration.zero);
+      final playing = ValueNotifier(false);
+      addTearDown(position.dispose);
+      addTearDown(playing.dispose);
+      final cues = List.generate(
+        2400,
+        (i) => DanmakuCue(
+          text: i % 47 == 0 ? '' : '弹幕$i${'长' * (i % 31)}',
+          offsetMs: (i * 97 % 2400) ~/ 4 * 200,
+        ),
+      );
+      await tester.pumpWidget(
+        Center(
+          child: SizedBox(
+            width: 400,
+            height: 500,
+            child: DanmakuLayer(
+              cues: cues,
+              area: area,
+              position: position,
+              playing: playing,
+            ),
+          ),
+        ),
+      );
+      final dynamic state = tester.state(find.byType(DanmakuLayer));
+      expect(state.measuredCountForTest, 4);
+
+      // 旧版整集测量，保留所有接纳的轨道；不使用窗口的提前淘汰判据。
+      final reference = DanmakuScheduler(
+        lanes: 5,
+        travelMs: 8000,
+        viewport: 400,
+        fixed: area != DanmakuArea.scroll,
+        rust: false,
+      );
+      addTearDown(reference.dispose);
+      final accepted = <({DanmakuCue cue, double top, double width})>[];
+      final ordered = List.of(cues)
+        ..sort((a, b) => a.offsetMs.compareTo(b.offsetMs));
+      for (final cue in ordered) {
+        final painter = TextPainter(
+          text: TextSpan(
+            text: cue.text,
+            style: const TextStyle(
+              fontSize: 15,
+              height: 1.15,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          maxLines: 1,
+          ellipsis: '…',
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: 300);
+        final width = painter.width;
+        painter.dispose();
+        final lane = reference.assign([
+          (offsetMs: cue.offsetMs, width: width),
+        ]).single;
+        if (lane < 0) continue;
+        final top = area == DanmakuArea.bottom
+            ? 498 - (lane + 1) * 25.25
+            : lane * 25.25 + 2;
+        accepted.add((cue: cue, top: top, width: width));
+      }
+      for (final ms in [
+        0,
+        199,
+        200,
+        7999,
+        8000,
+        8001,
+        17300,
+        88000,
+        12500,
+        0,
+        119999,
+        127800,
+        127801,
+      ]) {
+        position.value = Duration(milliseconds: ms);
+        await tester.pump();
+        final visible = accepted.where(
+          (item) => item.cue.offsetMs <= ms && item.cue.offsetMs >= ms - 8000,
+        );
+        expect(
+          state.visibleCuesForTest,
+          visible.map((e) => e.cue),
+          reason: 'ms=$ms',
+        );
+        expect(
+          state.layoutTopsForTest,
+          visible.map((e) => e.top),
+          reason: 'ms=$ms',
+        );
+        expect(
+          state.layoutWidthsForTest,
+          visible.map((e) => e.width),
+          reason: 'ms=$ms',
+        );
+      }
+      expect(state.layoutCountForTest, 0);
+      expect(state.measuredCountForTest, lessThan(cues.length ~/ 2));
+    });
+  }
+
+  testWidgets('固定弹幕在边界唤醒，暂停、倍速和隐藏时不空转', (tester) async {
+    final position = ValueNotifier(Duration.zero);
+    final playing = ValueNotifier(true);
+    addTearDown(position.dispose);
+    addTearDown(playing.dispose);
+    Future<void> show(bool visible, double rate) => tester.pumpWidget(
+      TickerMode(
+        enabled: visible,
+        child: DanmakuLayer(
+          cues: const [DanmakuCue(text: '边界', offsetMs: 2000)],
+          area: DanmakuArea.top,
+          position: position,
+          playing: playing,
+          rate: rate,
+          travel: const Duration(milliseconds: 1000),
+        ),
+      ),
+    );
+    await show(true, 1);
+    final dynamic state = tester.state(find.byType(DanmakuLayer));
+    expect(state.measuredCountForTest, 0);
+    expect(state.tickingForTest, isFalse);
+    await show(true, 2);
+    await tester.pump(const Duration(milliseconds: 999));
+    expect(state.layoutCountForTest, 0);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(state.layoutCountForTest, 1);
+    expect(state.tickingForTest, isFalse);
+    position.value = const Duration(milliseconds: 2400);
+    playing.value = false;
+    await tester.pump(const Duration(seconds: 3));
+    expect(state.layoutCountForTest, 1);
+    playing.value = true;
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(state.layoutCountForTest, 1);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(state.layoutCountForTest, 0);
+    position.value = Duration.zero;
+    await show(false, 2);
+    position.value = const Duration(milliseconds: 2500);
+    await tester.pump(const Duration(seconds: 2));
+    expect(state.layoutCountForTest, 0);
+    await show(true, 2);
+    expect(state.layoutCountForTest, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('滚动弹幕只在可见期间逐帧推进，隐藏后从实际位置恢复', (tester) async {
+    final position = ValueNotifier(Duration.zero);
+    final playing = ValueNotifier(true);
+    addTearDown(position.dispose);
+    addTearDown(playing.dispose);
+    Future<void> show(bool visible) => tester.pumpWidget(
+      TickerMode(
+        enabled: visible,
+        child: DanmakuLayer(
+          cues: const [DanmakuCue(text: '滚动', offsetMs: 5000)],
+          position: position,
+          playing: playing,
+        ),
+      ),
+    );
+    await show(false);
+    final dynamic state = tester.state(find.byType(DanmakuLayer));
+    expect(state.tickingForTest, isFalse);
+    await show(true);
+    await tester.pump(const Duration(milliseconds: 4999));
+    expect(state.tickingForTest, isFalse);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(state.tickingForTest, isTrue);
+    await show(false);
+    expect(state.tickingForTest, isFalse);
+    position.value = const Duration(seconds: 9);
+    await show(true);
+    expect(state.tickingForTest, isTrue);
+    expect(state.clockForTest, position.value);
+    await tester.pump(const Duration(milliseconds: 4001));
+    expect(state.tickingForTest, isFalse);
+    expect(state.layoutCountForTest, 0);
+  });
+
   test('暂停时弹幕时钟停在当前播放位置，不随流逝时间推进', () {
     const Duration base = Duration(seconds: 5);
     const Duration baseAtTick = Duration(seconds: 1);
@@ -215,9 +405,7 @@ void main() {
     expect(caughtUp, greaterThanOrEqualTo(const Duration(milliseconds: 580)));
   });
 
-  testWidgets('位置补间完成后保持连续时钟，不丢失补间窗口', (
-    WidgetTester tester,
-  ) async {
+  testWidgets('位置补间完成后保持连续时钟，不丢失补间窗口', (WidgetTester tester) async {
     final ValueNotifier<Duration> position = ValueNotifier<Duration>(
       Duration.zero,
     );

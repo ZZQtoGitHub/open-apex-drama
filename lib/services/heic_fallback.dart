@@ -60,21 +60,33 @@ bool looksLikeHeic(Uint8List header) {
   return false;
 }
 
-/// 读文件头判断是否 HEIC；读失败返回 null（未知），由调用方决定保守策略。
-///
-/// 读 64 字节以覆盖兼容品牌列表较长的封装器。
-Future<bool?> probeHeicFile(String path) async {
+enum CoverFormat { heic, jpeg, other }
+
+/// 复用同一次文件头读取区分 HEIC、不透明的 JPEG 与可能含透明度的其他格式。
+/// 读失败返回 null，由调用方决定保守策略。
+Future<CoverFormat?> probeCoverFormat(String path) async {
   try {
     final RandomAccessFile f = await File(path).open();
     try {
       final Uint8List header = await f.read(64);
-      return looksLikeHeic(header);
+      if (header.length >= 3 &&
+          header[0] == 0xff &&
+          header[1] == 0xd8 &&
+          header[2] == 0xff) {
+        return CoverFormat.jpeg;
+      }
+      return looksLikeHeic(header) ? CoverFormat.heic : CoverFormat.other;
     } finally {
       await f.close();
     }
   } catch (_) {
     return null;
   }
+}
+
+Future<bool?> probeHeicFile(String path) async {
+  final format = await probeCoverFormat(path);
+  return format == null ? null : format == CoverFormat.heic;
 }
 
 /// 快速读文件头并判断是否 HEIC；读失败按非 HEIC 处理。

@@ -34,7 +34,7 @@ class HeicThumbnailCache {
     int maxEntries = 1500,
     int maxDiskBytes = 64 * 1024 * 1024,
     int maxMemoryEntries = 128,
-    int maxMemoryBytes = 24 * 1024 * 1024,
+    int maxMemoryBytes = 12 * 1024 * 1024,
   }) : maxConcurrent = maxConcurrent < 1 ? 1 : maxConcurrent,
        maxEntries = maxEntries < 0 ? 0 : maxEntries,
        maxDiskBytes = maxDiskBytes < 0 ? 0 : maxDiskBytes,
@@ -68,6 +68,7 @@ class HeicThumbnailCache {
   final LinkedHashMap<String, Uint8List> _memory =
       LinkedHashMap<String, Uint8List>();
   int _memoryBytes = 0;
+  int _memoryEpoch = 0;
   final Map<String, Future<Uint8List?>> _inFlight =
       <String, Future<Uint8List?>>{};
   final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
@@ -176,6 +177,7 @@ class HeicThumbnailCache {
     // 在任何 await 之前捕获 generation：clear() 发生在 stat / 建目录 /
     // 读磁盘命中期间时，在途 load 不能把结果写回内存或磁盘。
     final int gen = _generation;
+    final int memoryEpoch = _memoryEpoch;
     if (!await isSupported()) {
       return null;
     }
@@ -209,7 +211,13 @@ class HeicThumbnailCache {
     if (existing != null) {
       return existing;
     }
-    final Future<Uint8List?> future = _loadAndDecode(key, source, width, gen);
+    final Future<Uint8List?> future = _loadAndDecode(
+      key,
+      source,
+      width,
+      gen,
+      memoryEpoch,
+    );
     _inFlight[key] = future;
     try {
       return await future;
@@ -221,6 +229,13 @@ class HeicThumbnailCache {
         _inFlight.remove(key);
       }
     }
+  }
+
+  /// 系统内存压力只淘汰缓存引用。可见封面仍能收到在途结果，也不用重解磁盘图。
+  void trimMemory() {
+    _memoryEpoch++;
+    _memory.clear();
+    _memoryBytes = 0;
   }
 
   /// 清空内存与磁盘缩略图；在途解码晚返回时不再写回缓存。
@@ -236,8 +251,7 @@ class HeicThumbnailCache {
     _clearing++;
     final Completer<void> done = _clearDone ??= Completer<void>();
     _generation++;
-    _memory.clear();
-    _memoryBytes = 0;
+    trimMemory();
     _inFlight.clear();
     _entryCount = null;
     _diskBytes = null;
@@ -299,6 +313,7 @@ class HeicThumbnailCache {
     File source,
     int width,
     int gen,
+    int memoryEpoch,
   ) async {
     try {
       if (gen != _generation) {
@@ -324,7 +339,7 @@ class HeicThumbnailCache {
         if (gen != _generation) {
           return null;
         }
-        _memoryPut(key, disk);
+        if (memoryEpoch == _memoryEpoch) _memoryPut(key, disk);
         return disk;
       }
       final Uint8List? bytes = await _runLimited(() async {
@@ -345,7 +360,7 @@ class HeicThumbnailCache {
         debugPrint('[heic-thumb] 解码结果不是 JPEG，忽略');
         return null;
       }
-      _memoryPut(key, bytes);
+      if (memoryEpoch == _memoryEpoch) _memoryPut(key, bytes);
       await _writeCached(dir, cached, bytes, gen);
       return bytes;
     } catch (error) {

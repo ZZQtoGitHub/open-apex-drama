@@ -122,7 +122,7 @@ class AppSideNav extends StatelessWidget {
                     20,
                   ),
                   child: Image.asset(
-                    'assets/images/logo-transparent.png',
+                    'assets/images/logo-transparent-sizes/logo-transparent-512.png',
                     width: collapsed ? 36 : 44,
                     height: collapsed ? 36 : 44,
                     alignment:

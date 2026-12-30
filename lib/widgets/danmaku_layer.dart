@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,7 @@ import '../models/danmaku_cue.dart';
 import '../player/danmaku_scheduler.dart';
 
 part 'danmaku_layer_painter.dart';
+part 'danmaku_window.dart';
 
 /// 弹幕层：按播放位置把弹幕从右往左推过去，或固定在顶部/底部显示。
 ///
@@ -115,10 +117,11 @@ double danmakuCorrectionProgress({
 
 class _DanmakuLayerState extends State<DanmakuLayer>
     with SingleTickerProviderStateMixin {
-  late final Ticker _ticker = createTicker(_onTick);
+  late final Ticker _ticker;
 
-  /// 补间后的播放位置，驱动重绘。
-  final ValueNotifier<Duration> _clock = ValueNotifier<Duration>(Duration.zero);
+  Duration _clock = Duration.zero;
+  Timer? _wake;
+  bool _visible = true;
 
   /// 最近一次来自播放器的真实位置，以及当时的 ticker 时间。
   Duration _base = Duration.zero;
@@ -135,9 +138,10 @@ class _DanmakuLayerState extends State<DanmakuLayer>
   static const Duration _correctionWindow = Duration(milliseconds: 300);
 
   @visibleForTesting
-  Duration get clockForTest => _clock.value;
+  Duration get clockForTest => _clock;
 
-  List<_CueLayout> _layouts = const <_CueLayout>[];
+  _CueWindow? _window;
+  List<_CueLayout> get _layouts => _window?.layouts ?? const <_CueLayout>[];
   List<DanmakuCue>? _preparedCues;
   Size? _preparedSize;
   DanmakuArea? _preparedArea;
@@ -154,6 +158,16 @@ class _DanmakuLayerState extends State<DanmakuLayer>
   int get layoutCountForTest => _layouts.length;
 
   @visibleForTesting
+  int get measuredCountForTest => _window?.measurements ?? 0;
+
+  @visibleForTesting
+  bool get tickingForTest => _ticker.isActive;
+
+  @visibleForTesting
+  List<DanmakuCue> get visibleCuesForTest =>
+      _layouts.map((layout) => layout.cue).toList();
+
+  @visibleForTesting
   List<double> get layoutTopsForTest =>
       _layouts.map((_CueLayout layout) => layout.top).toList();
 
@@ -164,14 +178,19 @@ class _DanmakuLayerState extends State<DanmakuLayer>
   @override
   void initState() {
     super.initState();
+    _ticker = createTicker(_onTick);
     widget.position.addListener(_onPosition);
     widget.playing.addListener(_onPlayingChanged);
-    _base = widget.position.value;
-    // 暂停时没有补间工作：不启动常驻 Ticker，避免手机锁屏/暂停画面仍
-    // 每帧执行一次回调。时钟先对齐真实位置，恢复播放时再从零开始计时。
-    _clock.value = _base;
-    if (widget.playing.value) {
-      _ticker.start();
+    _clock = _base = widget.position.value;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final visible = TickerMode.valuesOf(context).enabled;
+    if (visible != _visible) {
+      _visible = visible;
+      _onPlayingChanged();
     }
   }
 
@@ -181,22 +200,21 @@ class _DanmakuLayerState extends State<DanmakuLayer>
     if (oldWidget.position != widget.position) {
       oldWidget.position.removeListener(_onPosition);
       widget.position.addListener(_onPosition);
-      _base = widget.position.value;
-      _correction = Duration.zero;
-      if (!widget.playing.value) {
-        _clock.value = _base;
-      }
     }
     if (oldWidget.playing != widget.playing) {
       oldWidget.playing.removeListener(_onPlayingChanged);
       widget.playing.addListener(_onPlayingChanged);
-      _onPlayingChanged();
     }
-    if (oldWidget.rate != widget.rate) {
-      // 倍速切换时按真实位置重新起算，避免沿用旧速率的时间差。
-      _base = widget.position.value;
-      _baseAtTick = _tickNow;
-      _correction = Duration.zero;
+    if (widget.cues.isEmpty) {
+      _window?.dispose();
+      _window = null;
+      _preparedCues = null;
+    }
+    if (oldWidget.position != widget.position ||
+        oldWidget.playing != widget.playing ||
+        oldWidget.rate != widget.rate ||
+        widget.cues.isEmpty) {
+      _onPlayingChanged();
     }
   }
 
@@ -204,25 +222,20 @@ class _DanmakuLayerState extends State<DanmakuLayer>
   void dispose() {
     widget.position.removeListener(_onPosition);
     widget.playing.removeListener(_onPlayingChanged);
+    _wake?.cancel();
     _ticker.dispose();
-    for (final _CueLayout layout in _layouts) {
-      layout.painter.dispose();
-    }
-    _clock.dispose();
+    _window?.dispose();
     super.dispose();
   }
 
   void _onPosition() {
     final Duration target = widget.position.value;
-    final Duration current = _clock.value;
+    final Duration current = _clock;
     final Duration drift = target - current;
 
     // 暂停或用户跳转进度：直接对齐，弹幕应立刻跟到新位置。
-    if (!widget.playing.value || drift.abs() > _hardSeekThreshold) {
-      _base = target;
-      _baseAtTick = _tickNow;
-      _correction = Duration.zero;
-      _clock.value = target;
+    if (!_ticker.isActive || drift.abs() > _hardSeekThreshold) {
+      _onPlayingChanged();
       return;
     }
 
@@ -237,38 +250,44 @@ class _DanmakuLayerState extends State<DanmakuLayer>
   /// 播放/暂停切换时把补间基准对齐到真实位置，避免恢复播放时跳一下。
   void _onPlayingChanged() {
     _base = widget.position.value;
+    _baseAtTick = _tickNow;
     _correction = Duration.zero;
-    if (widget.playing.value) {
+    _advance(_base);
+  }
+
+  // 只有屏幕上有移动的文字才需要逐帧补间。固定弹幕及空档只在
+  // 出现/消失边界唤醒；播放器回报、变速、暂停和 seek 均重新定锚。
+  void _advance(Duration time) {
+    _clock = time;
+    final window = _window;
+    if (_visible) window?.advance(time.inMilliseconds);
+    final running = _visible && widget.playing.value && widget.rate > 0;
+    if (running && window != null && window.moving) {
       if (!_ticker.isActive) {
-        // Ticker.stop() 重置 elapsed；下一次恢复时也从零开始，避免把暂停前
-        // 的 elapsed 与新一轮 Ticker 混算成负的补间时间。
-        _tickNow = Duration.zero;
-        _baseAtTick = Duration.zero;
+        _wake?.cancel();
+        _wake = null;
+        _base = time;
+        _tickNow = _baseAtTick = _correction = Duration.zero;
         _ticker.start();
-      } else {
-        // 替换 playing listenable 但值仍为 true 时不能把活跃 Ticker 的
-        // elapsed 清零，否则下一帧会把整段旧 elapsed 当成新补间。
-        _baseAtTick = _tickNow;
       }
-    } else {
-      if (_ticker.isActive) {
-        _ticker.stop();
-      }
-      _tickNow = Duration.zero;
-      _baseAtTick = Duration.zero;
-      _clock.value = _base;
+      return;
+    }
+    if (_ticker.isActive) _ticker.stop();
+    _wake?.cancel();
+    _wake = null;
+    final nextMs = window?.nextChangeMs;
+    if (running && nextMs != null) {
+      final next = Duration(milliseconds: nextMs);
+      final us = ((next - time).inMicroseconds / widget.rate).ceil();
+      _wake = Timer(
+        Duration(microseconds: math.max(1, us)),
+        () => _advance(next),
+      );
     }
   }
 
   void _onTick(Duration elapsed) {
     _tickNow = elapsed;
-    // 暂停时不推进：position 流不再推送，若继续按流逝时间外推，
-    // 弹幕就会脱离视频进度条一直滚。冻结在最近一次真实位置上。
-    if (!widget.playing.value) {
-      _baseAtTick = elapsed;
-      _clock.value = _base;
-      return;
-    }
     final Duration pos = danmakuClockAt(
       base: _base,
       baseAtTick: _baseAtTick,
@@ -276,7 +295,7 @@ class _DanmakuLayerState extends State<DanmakuLayer>
       playing: widget.playing.value,
       rate: widget.rate,
     );
-    _clock.value = _applyCorrection(pos, elapsed);
+    _advance(_applyCorrection(pos, elapsed));
   }
 
   /// 把位置更新时的偏差在 [_correctionWindow] 内线性吃掉；补完后把
@@ -316,23 +335,14 @@ class _DanmakuLayerState extends State<DanmakuLayer>
         _ensurePrepared(size);
         return IgnorePointer(
           child: RepaintBoundary(
-            child: CustomPaint(
-              size: size,
-              painter: _DanmakuPainter(
-                layouts: _layouts,
-                clock: _clock,
-                travel: widget.travel,
-                fontSize: widget.fontSize,
-                area: widget.area,
-              ),
-            ),
+            child: CustomPaint(size: size, painter: _DanmakuPainter(_window!)),
           ),
         );
       },
     );
   }
 
-  /// 预排文本尺寸与轨道；尺寸、数据或渲染参数变化时才重算。
+  /// 尺寸、数据或渲染参数变化时重置时间线，文字到播放窗口才排版。
   void _ensurePrepared(Size size) {
     if (_preparedSize == size &&
         identical(_preparedCues, widget.cues) &&
@@ -341,91 +351,25 @@ class _DanmakuLayerState extends State<DanmakuLayer>
         _preparedTravel == widget.travel) {
       return;
     }
-    final bool fixed = widget.area != DanmakuArea.scroll;
-    final int travelMs = widget.travel.inMilliseconds;
     final double lineHeight = widget.fontSize * 1.15 + 8;
     final double bandHeight = size.height * _laneBandFraction;
     final int lanes = math.max(
       1,
       math.min(_maxLanes, (bandHeight / lineHeight).floor()),
     );
-    final List<_CueLayout> out = <_CueLayout>[];
-    final List<DanmakuCue> cues = List<DanmakuCue>.of(widget.cues)
-      ..sort((DanmakuCue a, DanmakuCue b) => a.offsetMs.compareTo(b.offsetMs));
-    final scheduler = DanmakuScheduler(
+    final replacement = _CueWindow(
+      widget,
+      size: size,
+      lineHeight: lineHeight,
       lanes: lanes,
-      travelMs: travelMs,
-      viewport: size.width,
-      fixed: fixed,
     );
-    final painters = <TextPainter>[];
-    final batch = <MeasuredCue>[];
-    try {
-      for (
-        int start = 0;
-        start < cues.length;
-        start += DanmakuScheduler.batchSize
-      ) {
-        final end = math.min(start + DanmakuScheduler.batchSize, cues.length);
-        for (int i = start; i < end; i++) {
-          final cue = cues[i];
-          final painter = TextPainter(
-            text: TextSpan(
-              text: cue.text,
-              style: TextStyle(
-                fontSize: widget.fontSize,
-                height: 1.15,
-                fontWeight: FontWeight.w600,
-                color: Colors.white,
-                shadows: const <Shadow>[
-                  Shadow(color: Color(0xCC000000), blurRadius: 3),
-                ],
-              ),
-            ),
-            maxLines: 1,
-            ellipsis: '…',
-            textDirection: TextDirection.ltr,
-          );
-          painters.add(painter);
-          painter.layout(maxWidth: size.width * 0.75);
-          batch.add((offsetMs: cue.offsetMs, width: painter.width));
-        }
-        final assigned = scheduler.assign(batch);
-        for (int i = 0; i < assigned.length; i++) {
-          final lane = assigned[i];
-          if (lane < 0) {
-            painters[i].dispose();
-            continue;
-          }
-          final top = widget.area == DanmakuArea.bottom
-              ? size.height - (lane + 1) * lineHeight - 2
-              : lane * lineHeight + 2;
-          out.add(
-            _CueLayout(cue: cues[start + i], painter: painters[i], top: top),
-          );
-        }
-        painters.clear();
-        batch.clear();
-      }
-    } catch (_) {
-      for (final painter in painters) {
-        painter.dispose();
-      }
-      for (final layout in out) {
-        layout.painter.dispose();
-      }
-      rethrow;
-    } finally {
-      scheduler.dispose();
-    }
+    _window?.dispose();
+    _window = replacement;
     _preparedSize = size;
     _preparedCues = widget.cues;
     _preparedArea = widget.area;
     _preparedFontSize = widget.fontSize;
     _preparedTravel = widget.travel;
-    for (final _CueLayout old in _layouts) {
-      old.painter.dispose();
-    }
-    _layouts = out;
+    _advance(_clock);
   }
 }

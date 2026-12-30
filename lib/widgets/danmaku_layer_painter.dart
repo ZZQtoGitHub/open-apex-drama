@@ -13,48 +13,18 @@ class _CueLayout {
 
 /// 弹幕绘制器：滚动弹幕从右往左，顶部/底部弹幕水平居中停留。
 class _DanmakuPainter extends CustomPainter {
-  _DanmakuPainter({
-    required this.layouts,
-    required this.clock,
-    required this.travel,
-    required this.fontSize,
-    required this.area,
-  }) : super(repaint: clock);
+  _DanmakuPainter(this.window) : super(repaint: window);
 
-  final List<_CueLayout> layouts;
-  final ValueListenable<Duration> clock;
-  final Duration travel;
-  final double fontSize;
-  final DanmakuArea area;
+  final _CueWindow window;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final double ms = clock.value.inMilliseconds.toDouble();
-    final double travelMs = travel.inMilliseconds.toDouble();
-    final bool fixed = area != DanmakuArea.scroll;
-    // [_ensurePrepared] 按 offsetMs 排序；只扫描仍可能可见的时间窗口，
-    // 避免长集弹幕在 Android 手机上每帧遍历整集布局。
-    int first = 0;
-    int last = layouts.length;
-    while (first < last) {
-      final int middle = (first + last) ~/ 2;
-      final _CueLayout layout = layouts[middle];
-      final double end = layout.cue.offsetMs.toDouble() + travelMs;
-      if (end < ms) {
-        first = middle + 1;
-      } else {
-        last = middle;
-      }
-    }
-    for (int index = first; index < layouts.length; index++) {
-      final _CueLayout layout = layouts[index];
+    if (window.layouts.isEmpty) return;
+    final double ms = window.timeMs.toDouble();
+    final double travelMs = window.scheduler.travelMs.toDouble();
+    final bool fixed = window.scheduler.fixed;
+    for (final layout in window.layouts) {
       final double start = layout.cue.offsetMs.toDouble();
-      if (ms < start) {
-        break;
-      }
-      if (ms > start + travelMs) {
-        continue;
-      }
       final double x;
       if (fixed) {
         // 顶部/底部弹幕水平居中，停留 travel 时长后消失。
@@ -71,10 +41,6 @@ class _DanmakuPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _DanmakuPainter oldDelegate) {
-    return oldDelegate.layouts != layouts ||
-        oldDelegate.travel != travel ||
-        oldDelegate.fontSize != fontSize ||
-        oldDelegate.area != area;
-  }
+  bool shouldRepaint(covariant _DanmakuPainter oldDelegate) =>
+      oldDelegate.window != window;
 }

@@ -202,7 +202,11 @@ void main() {
       expect(calls.length, 1);
       expect(calls.single.$1, heic.path);
       final double dpr = tester.view.devicePixelRatio;
-      expect(calls.single.$2, ((100 * dpr) / 256).ceil() * 256);
+      expect(calls.single.$2, ((100 * dpr) / 64).ceil() * 64);
+      await _pumpUntil(
+        tester,
+        () => find.byType(GradientArtwork).evaluate().isEmpty,
+      );
       final Image image = tester.widget<Image>(find.byType(Image));
       expect(image.image, isA<MemoryImage>());
       expect((image.image as MemoryImage).bytes, same(thumb));
@@ -486,12 +490,12 @@ void main() {
       await _pumpPoster(tester, _drama('a'), width: 100);
       await _pumpUntil(tester, () => _showsMemoryBytes(tester, thumbSmall));
       final double dpr = tester.view.devicePixelRatio;
-      final int smallWidth = ((100 * dpr) / 256).ceil() * 256;
+      final int smallWidth = ((100 * dpr) / 64).ceil() * 64;
       expect(widths, <int>[smallWidth]);
 
       await _pumpPoster(tester, _drama('a'), width: 300);
       await _pumpUntil(tester, () => _showsMemoryBytes(tester, thumbLarge));
-      final int largeWidth = ((300 * dpr) / 256).ceil() * 256;
+      final int largeWidth = ((300 * dpr) / 128).ceil() * 128;
       expect(widths, <int>[smallWidth, largeWidth]);
       expect(tester.takeException(), isNull);
     });
@@ -602,7 +606,7 @@ void main() {
       await _pumpUntil(tester, () => cache.isIdle);
 
       final double dpr = tester.view.devicePixelRatio;
-      final int largeWidth = ((300 * dpr) / 256).ceil() * 256;
+      final int largeWidth = ((300 * dpr) / 128).ceil() * 128;
       expect(
         calls.any((c) => c.$1 == heicB.path && c.$2 == largeWidth),
         isTrue,
@@ -610,6 +614,48 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  for (final opaque in [false, true]) {
+    testWidgets('普通封面按显示尺寸解码，仅 JPEG 首帧成功后移除占位 opaque=$opaque', (tester) async {
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      await tester.runAsync(() async {
+        final dir = _tempDir();
+        final cover = File('${dir.path}/cover.bin');
+        await cover.writeAsBytes(opaque ? _jpegBytes : _pngBytes);
+        _useAndroidHeicCache(
+          decoder: (_, _) async => null,
+          cacheDir: Directory('${dir.path}/thumbs'),
+        );
+        _useCoverCache((_, _) => Stream.value(cover));
+        final drama = _drama('file', coverUrl: 'https://cdn/file');
+        await _pumpPoster(tester, drama);
+        final raw = find.descendant(
+          of: find.byType(PosterArtwork),
+          matching: find.byType(RawImage),
+        );
+        await _pumpUntil(
+          tester,
+          () =>
+              raw.evaluate().isNotEmpty &&
+              tester.widget<RawImage>(raw).image != null,
+        );
+        expect(
+          find.byType(GradientArtwork),
+          opaque ? findsNothing : findsOneWidget,
+        );
+        expect(
+          (tester.widget<Image>(find.byType(Image)).image as ResizeImage).width,
+          320,
+        );
+        await _pumpPoster(tester, drama, width: 105);
+        expect(
+          (tester.widget<Image>(find.byType(Image)).image as ResizeImage).width,
+          320,
+        );
+      });
+    });
+  }
 
   testWidgets('无后缀 URL 且文件为非 HEIC 时仍走 Image.file', (WidgetTester tester) async {
     await tester.runAsync(() async {

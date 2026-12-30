@@ -7,6 +7,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 
 import '../app_state/update_channel_prefs.dart';
 import '../providers/sync_providers.dart';
+import '../services/heic_thumbnail_cache.dart';
 import '../services/update_mirror_probe.dart';
 import '../services/update_prompt.dart';
 import '../services/update_service.dart';
@@ -30,7 +31,7 @@ class AppShell extends ConsumerStatefulWidget {
   ConsumerState<AppShell> createState() => _AppShellState();
 }
 
-class _AppShellState extends ConsumerState<AppShell> {
+class _AppShellState extends ConsumerState<AppShell> with WidgetsBindingObserver {
   // IndexedStack 页索引（与两套导航条目的 tab 一致）：
   // 0 首页 / 1 分类 / 2 看剧 / 3 榜单 / 4 最近更新 / 5 追剧 / 6 我的。
   // 榜单、最近更新只有桌面侧边栏展示，移动端底部导航不含；槽位始终在栈内，
@@ -86,7 +87,11 @@ class _AppShellState extends ConsumerState<AppShell> {
       FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
 
   @override
+  void didHaveMemoryPressure() => HeicThumbnailCache.instance.trimMemory();
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     FocusManager.instance.removeHighlightModeListener(_onHighlightModeChanged);
     for (final FocusNode node in _navNodes) {
       node.dispose();
@@ -131,6 +136,7 @@ class _AppShellState extends ConsumerState<AppShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     // 触屏与遥控器来回切换时要重建：否则上一次遥控留下的 _navHasFocus
     // 会一直压着信息流的 active，切回触屏后仍然是暂停状态。
     FocusManager.instance.addHighlightModeListener(_onHighlightModeChanged);
@@ -238,7 +244,7 @@ class _AppShellState extends ConsumerState<AppShell> {
   /// index order, so replacing a placeholder with a page does not move any
   /// mounted page and [IndexedStack] continues to preserve its State objects.
   List<Widget> _buildPageSlots() {
-    return <Widget>[
+    final pages = <Widget>[
       if (_visited[0])
         HomeScreen(
           onOpenRankTab: () => _selectTab(_rankTab),
@@ -277,6 +283,11 @@ class _AppShellState extends ConsumerState<AppShell> {
       else
         const SizedBox.shrink(),
     ];
+    // IndexedStack 保留页面和滚动位置，但本身不会暂停隐藏页的动画。
+    return List<Widget>.generate(
+      pages.length,
+      (i) => TickerMode(enabled: i == _index, child: pages[i]),
+    );
   }
 
   @override

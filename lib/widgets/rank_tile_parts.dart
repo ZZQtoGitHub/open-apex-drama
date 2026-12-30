@@ -108,6 +108,8 @@ class RankActorAvatar extends StatelessWidget {
             ? placeholder
             : Image.network(
                 url,
+                cacheWidth: (size * MediaQuery.devicePixelRatioOf(context))
+                    .ceil(),
                 fit: BoxFit.cover,
                 excludeFromSemantics: true,
                 errorBuilder: (_, _, _) => placeholder,

@@ -34,33 +34,41 @@ class PosterArtwork extends StatelessWidget {
       PosterVariant.full => 0.58,
     };
     final bool hasCover = drama.coverUrl.isNotEmpty;
+    final placeholder = GradientArtwork(
+      colors: drama.coverColors,
+      glyph: drama.title,
+      scrim: scrim,
+      wordmarkOpacity: variant == PosterVariant.full ? 0.06 : 0.10,
+      wordmarkScale: variant == PosterVariant.full ? 0.50 : 0.64,
+    );
 
     return Stack(
       fit: StackFit.expand,
       children: <Widget>[
-        // 渐变兜底永远在底层：图片加载期间与失败时自然露出。
-        GradientArtwork(
-          colors: drama.coverColors,
-          glyph: drama.title,
-          scrim: scrim,
-          wordmarkOpacity: variant == PosterVariant.full ? 0.06 : 0.10,
-          wordmarkScale: variant == PosterVariant.full ? 0.50 : 0.64,
-        ),
-        if (hasCover)
+        if (!hasCover)
+          placeholder
+        else
           LayoutBuilder(
             builder: (BuildContext context, BoxConstraints constraints) {
-              // 按布局宽度解码，但收敛到 256 像素一档（向上取整）：源图常见
-              // 750~1080 宽，而桌面卡片只有一两百逻辑像素，全尺寸解码白白占
-              // 内存与 UI 线程时间。收敛档位让 ImageCache 的 key 不随布局
-              // 微抖（旋转/滚动/状态栏变化）漂移——横竖屏往返时各自命中
-              // 之前已解码的那一份，避免整页封面重解 HEIC 造成掉帧。
-              final double width = constraints.maxWidth;
-              final int? cacheWidth = width.isFinite && width > 0
-                  ? ((width * MediaQuery.devicePixelRatioOf(context)) / 256)
-                      .ceil() *
-                      256
-                  : null;
-              return _CoverImage(drama: drama, cacheWidth: cacheWidth);
+              final pixels =
+                  constraints.maxWidth * MediaQuery.devicePixelRatioOf(context);
+              // 安卓小卡按 64/128 像素向上取整，减少过度解码，仍可复用相邻尺寸。
+              // 全屏封面和大图沿用原档位，保留裁剪余量。
+              final small =
+                  HeicThumbnailCache.instance.isEnabled &&
+                  variant != PosterVariant.full;
+              final step = !small || pixels > 1024
+                  ? 256
+                  : pixels > 512
+                  ? 128
+                  : 64;
+              return _CoverImage(
+                drama: drama,
+                placeholder: placeholder,
+                cacheWidth: pixels.isFinite && pixels > 0
+                    ? (pixels / step).ceil() * step
+                    : null,
+              );
             },
           ),
         // 真实封面压一层暗色遮罩，保证角标/标题可读（与渐变占位的 scrim 一致）。
@@ -88,9 +96,14 @@ class PosterArtwork extends StatelessWidget {
 /// 从磁盘缓存取出的封面图；取出前与解码失败时都露出底下的渐变占位。
 /// 过期重下期间先显示旧图，新图到了原地替换。
 class _CoverImage extends StatefulWidget {
-  const _CoverImage({required this.drama, this.cacheWidth});
+  const _CoverImage({
+    required this.drama,
+    required this.placeholder,
+    this.cacheWidth,
+  });
 
   final Drama drama;
+  final Widget placeholder;
   final int? cacheWidth;
 
   @override
@@ -100,6 +113,7 @@ class _CoverImage extends StatefulWidget {
 class _CoverImageState extends State<_CoverImage> {
   StreamSubscription<File>? _subscription;
   File? _file;
+  bool _fileIsJpeg = false;
   File? _heicSource;
   Uint8List? _heicBytes;
   ui.Image? _fallbackImage;
@@ -172,6 +186,7 @@ class _CoverImageState extends State<_CoverImage> {
       setState(() {
         _resetFallback();
         _file = file;
+        _fileIsJpeg = false;
         _heicSource = null;
         _heicBytes = null;
       });
@@ -181,7 +196,7 @@ class _CoverImageState extends State<_CoverImage> {
   /// Android：先看文件头，HEIC 交给后台解码成 JPEG 缩略图，绝不把
   /// HEIC 源文件交给 Image.file（否则会在 UI 线程等 HEVC 头解码）。
   void _handleAndroidFile(File file) {
-    setState(_resetFallback);
+    _resetFallback();
     _heicSource = null;
     final int gen = _generation;
     _resolveAndroidFile(file, gen);
@@ -189,16 +204,18 @@ class _CoverImageState extends State<_CoverImage> {
 
   Future<void> _resolveAndroidFile(File file, int gen) async {
     final bool urlHeic = _coverUrlLooksHeic(widget.drama.coverUrl);
-    final bool? probe = urlHeic ? true : await probeHeicFile(file.path);
+    final format = urlHeic
+        ? CoverFormat.heic
+        : await probeCoverFormat(file.path);
     if (!mounted || gen != _generation) {
       return;
     }
     // 无后缀 URL 且文件头读取失败时按 HEIC 处理，避免把未知文件交给
     // Image.file 在 UI 线程解码。
-    final bool heic = urlHeic || probe != false;
-    if (!heic) {
+    if (format != null && format != CoverFormat.heic) {
       setState(() {
         _file = file;
+        _fileIsJpeg = format == CoverFormat.jpeg;
         _heicSource = null;
         _heicBytes = null;
       });
@@ -212,6 +229,7 @@ class _CoverImageState extends State<_CoverImage> {
       // API < 28 等不支持后台解码的环境回退原 Image.file 路径。
       setState(() {
         _file = file;
+        _fileIsJpeg = false;
         _heicSource = null;
         _heicBytes = null;
       });
@@ -305,14 +323,19 @@ class _CoverImageState extends State<_CoverImage> {
     }
   }
 
+  Widget _withPlaceholder(Widget child) =>
+      Stack(fit: StackFit.expand, children: [widget.placeholder, child]);
+
   @override
   Widget build(BuildContext context) {
     final ui.Image? fallback = _fallbackImage;
     if (fallback != null) {
-      return RawImage(
-        image: fallback,
-        fit: BoxFit.cover,
-        alignment: Alignment.topCenter,
+      return _withPlaceholder(
+        RawImage(
+          image: fallback,
+          fit: BoxFit.cover,
+          alignment: Alignment.topCenter,
+        ),
       );
     }
     final Uint8List? heicBytes = _heicBytes;
@@ -322,13 +345,16 @@ class _CoverImageState extends State<_CoverImage> {
         fit: BoxFit.cover,
         alignment: Alignment.topCenter,
         gaplessPlayback: true,
+        // 换图时 child 可能仍在显示旧 JPEG，不能拿占位直接替换它。
+        frameBuilder: (_, child, frame, sync) =>
+            sync || frame != null ? child : _withPlaceholder(child),
         // 缩略图解码失败（文件损坏等）静默回落渐变占位。
-        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+        errorBuilder: (_, _, _) => widget.placeholder,
       );
     }
     final File? file = _file;
     if (file == null) {
-      return const SizedBox.shrink();
+      return widget.placeholder;
     }
     return Image.file(
       file,
@@ -339,15 +365,15 @@ class _CoverImageState extends State<_CoverImage> {
       // Windows / Linux 上原解码失败且文件确为 HEIC 时，改走包内 libheif。
       errorBuilder: (_, _, _) {
         _scheduleFallback(file);
-        return const SizedBox.shrink();
+        return widget.placeholder;
       },
       // 加载完成前也露出渐变底，避免闪白。
       frameBuilder:
           (BuildContext context, Widget child, int? frame, bool wasLoaded) {
             if (wasLoaded || frame != null) {
-              return child;
+              return _fileIsJpeg ? child : _withPlaceholder(child);
             }
-            return const SizedBox.shrink();
+            return widget.placeholder;
           },
     );
   }

@@ -13,6 +13,19 @@ enum PlayerEntry { playerScreen, watchFeed }
 /// 播放器在入口内的角色：正在播放的那一路，或为下一集预热的第二路。
 enum PlayerRole { main, preload }
 
+/// Feed previews often have a second muted decoder. Apply the same budget to
+/// both so promotion never changes buffering policy mid-stream. Keep the full
+/// player's default for longer episodes, seeking and high bitrate playback.
+PlayerConfiguration playbackConfiguration(
+  PlayerEntry entry,
+  TargetPlatform platform,
+) {
+  if (platform == TargetPlatform.android && entry == PlayerEntry.watchFeed) {
+    return const PlayerConfiguration(bufferSize: 12 * 1024 * 1024);
+  }
+  return const PlayerConfiguration();
+}
+
 /// 开流失败的固定类别；原始错误文本与接口码都不进入日志。
 enum PlayerOpenFailure {
   api,
@@ -250,8 +263,7 @@ class PlayerEnvironment {
   /// 注入的实现没有原生视频输出，不建 [VideoController]（它依赖原生播放器的
   /// 初始化时序），画面位置显示封面。
   ///
-  /// [entry] / [role] 只用于诊断：同一次运行里两路播放器（主播放器与下一集
-  /// 预加载）靠它们区分。
+  /// [entry] 选择缓冲策略；[role] 仅用于区分诊断中的主路和备用路。
   PlayerBundle createPlayer(
     VideoControllerConfiguration configuration, {
     PlayerEntry entry = PlayerEntry.playerScreen,
@@ -267,7 +279,9 @@ class PlayerEnvironment {
         probe: _attachProbe(player, entry, role, false, outputMode),
       );
     }
-    final Player player = Player();
+    final Player player = Player(
+      configuration: playbackConfiguration(entry, defaultTargetPlatform),
+    );
     try {
       final VideoController controller = VideoController(
         player,
