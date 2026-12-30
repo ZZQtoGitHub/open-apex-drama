@@ -21,7 +21,11 @@ import UIKit
   }
 
   private func registerScreenChannel(_ engineBridge: FlutterImplicitEngineBridge) {
-    guard let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "ApexScreenBrightness") else {
+    // iOS 侧 registrar(forPlugin:) 返回可选类型、messenger 是方法（与
+    // macOS 的属性写法不同，2026-12-29 CI 实证）。
+    guard let registrar = engineBridge.pluginRegistry.registrar(
+      forPlugin: "ApexScreenBrightness")
+    else {
       return
     }
     let channel = FlutterMethodChannel(
