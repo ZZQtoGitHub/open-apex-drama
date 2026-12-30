@@ -377,6 +377,63 @@ void main() {
   });
 
   group('CastController 播完判定', () {
+    testWidgets('末集播完取消轮询定时器，重播后只启动一个新定时器', (tester) async {
+      const interval = Duration(seconds: 1);
+      final transport = _FakeTransport();
+      final controller = CastController(
+        proxy: _StubProxy(),
+        transportFactory: (_) => transport,
+        pollInterval: interval,
+      );
+      // ended 态的回调原本就不查询设备，故直接观察定时器是否仍在运行。
+      final timers = <Timer>[];
+      try {
+        await runZoned(() async {
+          await controller.start(
+            device: device,
+            episode: 1,
+            userAgent: 'UA',
+            queue: CastQueue(
+              episodeCount: 1,
+              load: (int _, {bool fresh = false}) async => CastMedia(
+                upstream: Uri.parse('http://example.invalid/1.mp4'),
+                duration: const Duration(seconds: 60),
+              ),
+              title: (int _) => '第1集',
+              onProgress: (_) {},
+            ),
+          );
+          await tester.pump(interval);
+          expect(timers.single.isActive, isTrue);
+          transport
+            ..current = const Duration(seconds: 60)
+            ..state = 'STOPPED';
+          await tester.pump(interval);
+          expect(controller.phase, CastPhase.ended);
+          expect(timers.single.isActive, isFalse);
+
+          transport
+            ..current = Duration.zero
+            ..state = 'PLAYING';
+          await controller.resume();
+          expect(controller.phase, CastPhase.casting);
+          expect(timers, hasLength(2));
+          expect(timers.last.isActive, isTrue);
+          final checks = transport.stateChecks;
+          await tester.pump(interval);
+          expect(transport.stateChecks, checks + 1);
+        }, zoneSpecification: ZoneSpecification(
+          createPeriodicTimer: (self, parent, zone, duration, callback) {
+            final timer = parent.createPeriodicTimer(zone, duration, callback);
+            if (duration == interval) timers.add(timer);
+            return timer;
+          },
+        ));
+      } finally {
+        controller.dispose();
+      }
+    });
+
     test('设备一直报播放中但进度越过时长，也算播完并连播', () async {
       final _FakeTransport transport = _FakeTransport();
       final List<CastProgress> reported = <CastProgress>[];
