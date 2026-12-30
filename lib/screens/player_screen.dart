@@ -261,6 +261,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   final PlaybackHealth _health = PlaybackHealth();
   final PlaybackRecovery _recovery = PlaybackRecovery();
 
+  // 底层报错前可能先停播并把位置归零；这不代表用户按了暂停或回到片头。
+  Duration _lastStreamPosition = Duration.zero;
+  bool _resumeOnRecovery = true;
+
+  Duration _recoveryTarget(Player player) {
+    final current = player.state.position;
+    return !_loading && current > Duration.zero ? current : _lastStreamPosition;
+  }
+
+  void _seekFromControls(Player player, Duration target) {
+    // 明确回拖到零也要覆盖旧进度，区别于错误前收到的归零事件。
+    _lastStreamPosition = target;
+    unawaited(player.seek(target));
+  }
+
   /// 停滞定时器；恢复链自身也会开流，执行期间跳过检测避免误判。
   Timer? _stallTimer;
   bool _recoveryBusy = false;
@@ -1226,6 +1241,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final bool wasPlaying = _playing;
     _playing = playing;
     if (playing) {
+      if (!_loading) _resumeOnRecovery = true;
       _switchKeepsControlsHidden = false;
       _pendingControlsReveal?.cancel();
       _pendingControlsReveal = null;
@@ -1472,7 +1488,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           _recoveryBusy) {
         return;
       }
-      final bool active = (player.state.playing || player.state.buffering) &&
+      final bool active = _resumeOnRecovery &&
+          (player.state.playing || player.state.buffering) &&
           !player.state.completed;
       if (!_health.stalled(
         position: player.state.position,
@@ -1492,7 +1509,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _runRecovery(
           bundle: bundle,
           stream: stream,
-          resumeFrom: player.state.position,
+          resumeFrom: _recoveryTarget(player),
           playWhenReady: true,
         ).whenComplete(() {
           _recoveryBusy = false;
@@ -1725,6 +1742,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _playingSub?.cancel();
     _danmakuClock.value = player.state.position;
     _positionSub = player.stream.position.listen((Duration position) {
+      if (!_loading && position > Duration.zero && identical(player, _player)) {
+        _lastStreamPosition = position;
+      }
       _danmakuClock.value = position;
       _maybeClearRecoveredError(player, position);
       _persistProgress();
@@ -1910,6 +1930,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _lastFrame?.dispose();
     _lastFrame = null;
     _preloadFailedEpisode = null;
+    _lastStreamPosition = resumeFrom;
+    _resumeOnRecovery = playWhenReady;
     final int token = ++_bootToken;
     final EpisodeHeadCache? warmedHead = androidAutoAdvance ? _nextHead : null;
     if (warmedHead != null) _nextHead = null;
@@ -2080,14 +2102,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             _cachedOpenErrorSub = null;
           }
           if (!mounted || token != _bootToken) return;
+          final target = _recoveryTarget(player);
+          final resume = _resumeOnRecovery && !_bossPausedByMe;
           if (cachedUri != null) {
-            // 预取头部还没用过，优先重试它（保留原行为）。
+            // 暖片头回环失败，先复用当前地址直连。
             unawaited(
               _boot(
                 androidAutoAdvance: true,
                 directRetryBundle: bundle,
-                resumeFrom: _loading ? Duration.zero : player.state.position,
-                playWhenReady: _loading || player.state.playing,
+                resumeFrom: target,
+                playWhenReady: resume,
               ),
             );
             return;
@@ -2096,8 +2120,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             _runRecovery(
               bundle: bundle,
               stream: chosen,
-              resumeFrom: resumeFrom,
-              playWhenReady: playWhenReady,
+              resumeFrom: target,
+              playWhenReady: resume,
             ),
           );
         });
@@ -2135,7 +2159,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       } catch (_) {
         // 本地文件没有缓存地址可退：开流失败直接交给上层报错。
         if (isLocalFile || cachedUri == null || superseded()) rethrow;
-        await _boot(androidAutoAdvance: true, directRetryBundle: bundle);
+        await _boot(
+          androidAutoAdvance: true,
+          directRetryBundle: bundle,
+          resumeFrom: resumeFrom,
+          playWhenReady: playWhenReady,
+        );
         return;
       }
       if (superseded()) return;
@@ -3701,6 +3730,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (player == null) {
       return;
     }
+    _resumeOnRecovery = !player.state.playing;
     if (_superResolutionSupported) {
       // 后台编译自动暂停期间点播放：立即按当前模式继续播放，放弃自动恢复。
       if (_srRuntime.isPausedForBackgroundCompile(player)) {
@@ -3893,7 +3923,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (total == Duration.zero) {
       return;
     }
-    player.seek(total * fraction.clamp(0.0, 1.0));
+    _seekFromControls(player, total * fraction.clamp(0.0, 1.0));
   }
 
   /// 长按开始：临时切到 [_activeHoldRate] 倍速，松手恢复用户原倍速。
@@ -4619,6 +4649,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _lastFrame = null;
     _freezeFrame?.dispose();
     _freezeFrame = null;
+    _lastStreamPosition = Duration.zero;
+    _resumeOnRecovery = true;
     setState(() {
       _player = nextPlayer;
       _controller = nextController;
@@ -4898,7 +4930,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (target > total) {
       target = total;
     }
-    player.seek(target);
+    _seekFromControls(player, target);
     if (mounted) {
       setState(() {}); // 刷新中央指示器的时间。
     }
@@ -4943,7 +4975,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _scrubbing = false;
     final Player? player = _player;
     if (player != null && player.state.duration > Duration.zero) {
-      player.seek(_scrubTarget);
+      _seekFromControls(player, _scrubTarget);
       _persistProgress(force: true);
     }
     // 拖动结束后重新计时，让控制层回到自动隐藏节奏。
