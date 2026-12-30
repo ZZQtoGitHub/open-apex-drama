@@ -470,7 +470,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   String _danmakuEpisodeId = '';
   bool _danmakuOn = danmakuEnabledNotifier.value;
 
-  /// 弹幕层用的播放位置（随 position 流更新，层内部再做补间）。
+  /// 弹幕与进度条共用的播放位置（随 position 流更新，弹幕层内部再做补间）。
   final ValueNotifier<Duration> _danmakuClock =
       ValueNotifier<Duration>(Duration.zero);
 
@@ -5735,6 +5735,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                               // 预加载期间总时长可能已经发出，切集时重读新播放器状态。
                                               key: ObjectKey(_player),
                                               player: _player!,
+                                              position: _danmakuClock,
                                               onTogglePlay: _togglePlay,
                                               playFocusNode: _playButtonFocus,
                                               onSeek: _seekToFraction,
@@ -6648,6 +6649,7 @@ class _PlaybackProgress extends StatelessWidget {
   const _PlaybackProgress({
     super.key,
     required this.player,
+    required this.position,
     required this.onTogglePlay,
     this.playFocusNode,
     required this.onSeek,
@@ -6677,6 +6679,7 @@ class _PlaybackProgress extends StatelessWidget {
   });
 
   final Player player;
+  final ValueListenable<Duration> position;
   final VoidCallback onTogglePlay;
 
   /// 宽屏/电视控制栏里那个播放键的焦点节点（遥控器进入时落在这里）。
@@ -6716,212 +6719,199 @@ class _PlaybackProgress extends StatelessWidget {
   /// 竖屏底部选集条要显示的当前集与总集数（0 = 未知）。
   final int episodeNumber;
   final int episodeTotal;
+
+  // 控制层淡出后仍然挂载。仅时间和进度条跟随位置刷新，底部按钮、
+  // 选集栏及其焦点节点不依赖位置。播放键仍单独监听 playing。
+  static final TextStyle _timeStyle = TextStyle(
+    fontSize: 11,
+    height: 1.2,
+    color: Colors.white.withValues(alpha: 0.72),
+  );
+
+  Widget _buildTimeline() {
+    return StreamBuilder<Duration>(
+      stream: player.stream.duration,
+      initialData: player.state.duration,
+      builder: (context, snapshot) {
+        final Duration total = snapshot.data ?? Duration.zero;
+        final int totalMs = total.inMilliseconds;
+        return ValueListenableBuilder<Duration>(
+          valueListenable: position,
+          child: Text(_formatDuration(total), style: _timeStyle),
+          builder: (context, current, durationLabel) {
+            final double fraction = totalMs > 0
+                ? (current.inMilliseconds / totalMs).clamp(0.0, 1.0)
+                : 0.0;
+            return Row(
+              children: <Widget>[
+                Text(_formatDuration(current), style: _timeStyle),
+                Expanded(
+                  child: Semantics(
+                    label: '播放进度 ${(fraction * 100).round()}%',
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      child: _ProgressBar(value: fraction, onSeek: onSeek),
+                    ),
+                  ),
+                ),
+                durationLabel!,
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        StreamBuilder<Duration>(
-          stream: player.stream.position,
-          initialData: player.state.position,
-          builder: (BuildContext context, AsyncSnapshot<Duration> posSnap) {
-            return StreamBuilder<Duration>(
-              stream: player.stream.duration,
-              initialData: player.state.duration,
-              builder: (BuildContext context, AsyncSnapshot<Duration> durSnap) {
-                final Duration position = posSnap.data ?? Duration.zero;
-                final Duration total = durSnap.data ?? Duration.zero;
-                final double fraction = total.inMilliseconds > 0
-                    ? (position.inMilliseconds / total.inMilliseconds).clamp(
-                        0.0,
-                        1.0,
-                      )
-                    : 0.0;
-                return Column(
-                  children: <Widget>[
-                    Row(
-                      children: <Widget>[
-                        Text(
-                          _formatDuration(position),
-                          style: TextStyle(
-                            fontSize: 11,
-                            height: 1.2,
-                            color: Colors.white.withValues(alpha: 0.72),
+        _buildTimeline(),
+        const SizedBox(height: 2),
+        // 移动端竖屏：进度条下方一行选集入口，点开选集面板。
+        // 侧栏的选集已移除，这里是竖屏唯一的选集入口，所以只有
+        // 「确定只有一集」（电影 / 单集）才不展示；分集没拉到
+        // （总数为 0）仍要留着，否则用户会没有入口。
+        if (compact && episodeTotal != 1)
+          Padding(
+            padding: const EdgeInsets.only(top: 4, bottom: 6),
+            child: _CompactEpisodeBar(
+              episodeNumber: episodeNumber,
+              total: episodeTotal,
+              onTap: onOpenEpisodes,
+            ),
+          ),
+        Row(
+          children: <Widget>[
+            // 移动端竖屏：点画面暂停、上下滑切集；全屏与倍速
+            // 已上移到顶栏，底部只留时间与进度条。
+            if (!compact) ...<Widget>[
+              _GlassSquareButton(
+                icon: Icons.skip_previous_rounded,
+                tooltip: '上一集',
+                onPressed: onPrevious,
+              ),
+              StreamBuilder<bool>(
+                stream: player.stream.playing,
+                initialData: player.state.playing,
+                builder:
+                    (
+                      BuildContext context,
+                      AsyncSnapshot<bool> snapshot,
+                    ) {
+                      final bool playing =
+                          snapshot.data ?? false;
+                      return Semantics(
+                        button: true,
+                        label: playing ? '暂停' : '播放',
+                        child: IconButton(
+                          tooltip: playing ? '暂停' : '播放',
+                          focusNode: playFocusNode,
+                          onPressed: onTogglePlay,
+                          icon: Icon(
+                            playing
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                            size: 26,
+                            color: Colors.white,
                           ),
-                        ),
-                        Expanded(
-                          child: Semantics(
-                            label: '播放进度 ${(fraction * 100).round()}%',
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
+                          padding: EdgeInsets.zero,
+                          constraints:
+                              const BoxConstraints.tightFor(
+                                width: 34,
+                                height: 34,
                               ),
-                              child: _ProgressBar(
-                                value: fraction,
-                                onSeek: onSeek,
-                              ),
-                            ),
-                          ),
                         ),
-                        Text(
-                          _formatDuration(total),
-                          style: TextStyle(
-                            fontSize: 11,
-                            height: 1.2,
-                            color: Colors.white.withValues(alpha: 0.72),
-                          ),
+                      );
+                    },
+              ),
+              _GlassSquareButton(
+                icon: Icons.skip_next_rounded,
+                tooltip: '下一集',
+                onPressed: onNext,
+              ),
+              const SizedBox(width: 6),
+              _GlassSquareButton(
+                icon: muted
+                    ? Icons.volume_off_rounded
+                    : Icons.volume_up_rounded,
+                tooltip: muted ? '取消静音' : '静音',
+                onPressed: onToggleMute,
+              ),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: SizedBox(
+                    width: 90,
+                    child: SliderTheme(
+                      data: SliderThemeData(
+                        trackHeight: 3,
+                        overlayShape: SliderComponentShape.noOverlay,
+                        thumbShape: const RoundSliderThumbShape(
+                          enabledThumbRadius: 5,
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 2),
-                    // 移动端竖屏：进度条下方一行选集入口，点开选集面板。
-                    // 侧栏的选集已移除，这里是竖屏唯一的选集入口，所以只有
-                    // 「确定只有一集」（电影 / 单集）才不展示；分集没拉到
-                    // （总数为 0）仍要留着，否则用户会没有入口。
-                    if (compact && episodeTotal != 1)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4, bottom: 6),
-                        child: _CompactEpisodeBar(
-                          episodeNumber: episodeNumber,
-                          total: episodeTotal,
-                          onTap: onOpenEpisodes,
+                        activeTrackColor: AppTokens.immersiveAccent,
+                        inactiveTrackColor: Colors.white.withValues(
+                          alpha: 0.24,
+                        ),
+                        thumbColor: Colors.white,
+                      ),
+                      child: _EscapableSlider(
+                        // 音量条聚焦时长按 → 也归临时倍速管，
+                        // 不再被 Slider 抢成持续调高音量（issue #88）。
+                        onArrowRight: onArrowRightHold,
+                        builder: (FocusNode node) => Slider(
+                          focusNode: node,
+                          value: (muted ? 0.0 : volume).clamp(
+                            0.0,
+                            1.0,
+                          ),
+                          onChangeStart: onVolumeChangeStart,
+                          onChanged: onVolumeChanged,
+                          onChangeEnd: onVolumeChangeEnd,
                         ),
                       ),
-                    Row(
-                      children: <Widget>[
-                        // 移动端竖屏：点画面暂停、上下滑切集；全屏与倍速
-                        // 已上移到顶栏，底部只留时间与进度条。
-                        if (!compact) ...<Widget>[
-                          _GlassSquareButton(
-                            icon: Icons.skip_previous_rounded,
-                            tooltip: '上一集',
-                            onPressed: onPrevious,
-                          ),
-                          StreamBuilder<bool>(
-                            stream: player.stream.playing,
-                            initialData: player.state.playing,
-                            builder:
-                                (
-                                  BuildContext context,
-                                  AsyncSnapshot<bool> snapshot,
-                                ) {
-                                  final bool playing =
-                                      snapshot.data ?? false;
-                                  return Semantics(
-                                    button: true,
-                                    label: playing ? '暂停' : '播放',
-                                    child: IconButton(
-                                      tooltip: playing ? '暂停' : '播放',
-                                      focusNode: playFocusNode,
-                                      onPressed: onTogglePlay,
-                                      icon: Icon(
-                                        playing
-                                            ? Icons.pause_rounded
-                                            : Icons.play_arrow_rounded,
-                                        size: 26,
-                                        color: Colors.white,
-                                      ),
-                                      padding: EdgeInsets.zero,
-                                      constraints:
-                                          const BoxConstraints.tightFor(
-                                            width: 34,
-                                            height: 34,
-                                          ),
-                                    ),
-                                  );
-                                },
-                          ),
-                          _GlassSquareButton(
-                            icon: Icons.skip_next_rounded,
-                            tooltip: '下一集',
-                            onPressed: onNext,
-                          ),
-                          const SizedBox(width: 6),
-                          _GlassSquareButton(
-                            icon: muted
-                                ? Icons.volume_off_rounded
-                                : Icons.volume_up_rounded,
-                            tooltip: muted ? '取消静音' : '静音',
-                            onPressed: onToggleMute,
-                          ),
-                          Expanded(
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: SizedBox(
-                                width: 90,
-                                child: SliderTheme(
-                                  data: SliderThemeData(
-                                    trackHeight: 3,
-                                    overlayShape: SliderComponentShape.noOverlay,
-                                    thumbShape: const RoundSliderThumbShape(
-                                      enabledThumbRadius: 5,
-                                    ),
-                                    activeTrackColor: AppTokens.immersiveAccent,
-                                    inactiveTrackColor: Colors.white.withValues(
-                                      alpha: 0.24,
-                                    ),
-                                    thumbColor: Colors.white,
-                                  ),
-                                  child: _EscapableSlider(
-                                    // 音量条聚焦时长按 → 也归临时倍速管，
-                                    // 不再被 Slider 抢成持续调高音量（issue #88）。
-                                    onArrowRight: onArrowRightHold,
-                                    builder: (FocusNode node) => Slider(
-                                      focusNode: node,
-                                      value: (muted ? 0.0 : volume).clamp(
-                                        0.0,
-                                        1.0,
-                                      ),
-                                      onChangeStart: onVolumeChangeStart,
-                                      onChanged: onVolumeChanged,
-                                      onChangeEnd: onVolumeChangeEnd,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          if (onSuperResolution != null)
-                            _GlassSquareButton(
-                              icon: Icons.auto_awesome_rounded,
-                              tooltip: '超分辨率',
-                              iconColor: superResolutionSelected
-                                  ? AppTokens.immersiveAccent
-                                  : null,
-                              onPressed: onSuperResolution,
-                            ),
-                          _RailTextAction(
-                            label: speedLabel,
-                            onTap: onSpeed,
-                          ),
-                          _GlassSquareButton(
-                            icon: Icons.high_quality_rounded,
-                            tooltip: '清晰度',
-                            onPressed: onShowQuality,
-                          ),
-                          _GlassSquareButton(
-                            icon: Icons.list_rounded,
-                            tooltip: '选集',
-                            onPressed: onOpenEpisodes,
-                          ),
-                          ?rotateButton,
-                          ?miniPlayerButton,
-                          ?bossKeyButton,
-                          _GlassSquareButton(
-                            icon: isFullscreen
-                                ? Icons.fullscreen_exit_rounded
-                                : Icons.fullscreen_rounded,
-                            tooltip: isFullscreen ? '退出全屏' : '全屏',
-                            onPressed: onToggleFullscreen,
-                          ),
-                        ],
-                      ],
                     ),
-                  ],
-                );
-              },
-            );
-          },
+                  ),
+                ),
+              ),
+              if (onSuperResolution != null)
+                _GlassSquareButton(
+                  icon: Icons.auto_awesome_rounded,
+                  tooltip: '超分辨率',
+                  iconColor: superResolutionSelected
+                      ? AppTokens.immersiveAccent
+                      : null,
+                  onPressed: onSuperResolution,
+                ),
+              _RailTextAction(
+                label: speedLabel,
+                onTap: onSpeed,
+              ),
+              _GlassSquareButton(
+                icon: Icons.high_quality_rounded,
+                tooltip: '清晰度',
+                onPressed: onShowQuality,
+              ),
+              _GlassSquareButton(
+                icon: Icons.list_rounded,
+                tooltip: '选集',
+                onPressed: onOpenEpisodes,
+              ),
+              ?rotateButton,
+              ?miniPlayerButton,
+              ?bossKeyButton,
+              _GlassSquareButton(
+                icon: isFullscreen
+                    ? Icons.fullscreen_exit_rounded
+                    : Icons.fullscreen_rounded,
+                tooltip: isFullscreen ? '退出全屏' : '全屏',
+                onPressed: onToggleFullscreen,
+              ),
+            ],
+          ],
         ),
       ],
     );
@@ -7113,6 +7103,25 @@ class _ProgressBarState extends State<_ProgressBar> {
   /// 拖动中的预览分数；非拖动时为 null，显示播放器真实位置。
   double? _dragPreview;
 
+  // 播放 / 拖动只改变已播宽度和圆点位置。底轨与圆点本身不依赖进度或主题。
+  static const BorderRadius _radius = BorderRadius.all(Radius.circular(1));
+  static final Widget _track = Container(
+    height: 2,
+    decoration: BoxDecoration(
+      color: Colors.white.withValues(alpha: 0.24),
+      borderRadius: _radius,
+    ),
+  );
+  static final Widget _thumb = Container(
+    width: 8,
+    height: 8,
+    decoration: BoxDecoration(
+      shape: BoxShape.circle,
+      color: AppTokens.immersiveAccent,
+      border: Border.all(color: Colors.white.withValues(alpha: 0.85)),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     return SizedBox(
@@ -7159,35 +7168,18 @@ class _ProgressBarState extends State<_ProgressBar> {
             child: Stack(
               alignment: Alignment.centerLeft,
               children: <Widget>[
-                Container(
-                  height: 2,
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.24),
-                    borderRadius: BorderRadius.circular(1),
-                  ),
-                ),
+                _track,
                 Container(
                   width: playedWidth,
                   height: 2,
-                  decoration: BoxDecoration(
+                  decoration: const BoxDecoration(
                     color: AppTokens.immersiveAccent,
-                    borderRadius: BorderRadius.circular(1),
+                    borderRadius: _radius,
                   ),
                 ),
                 Positioned(
                   left: (playedWidth - 4).clamp(0, width),
-                  child: Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: AppTokens.immersiveAccent,
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.85),
-                        width: 1,
-                      ),
-                    ),
-                  ),
+                  child: _thumb,
                 ),
               ],
             ),
