@@ -199,6 +199,9 @@ class _DanmakuLayerState extends State<DanmakuLayer>
     widget.position.removeListener(_onPosition);
     widget.playing.removeListener(_onPlayingChanged);
     _ticker.dispose();
+    for (final _CueLayout layout in _layouts) {
+      layout.painter.dispose();
+    }
     _clock.dispose();
     super.dispose();
   }

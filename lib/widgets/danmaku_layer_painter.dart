@@ -39,9 +39,27 @@ class _DanmakuPainter extends CustomPainter {
     final double ms = clock.value.inMilliseconds.toDouble();
     final double travelMs = travel.inMilliseconds.toDouble();
     final bool fixed = area != DanmakuArea.scroll;
-    for (final _CueLayout layout in layouts) {
+    // [_ensurePrepared] 按 offsetMs 排序；只扫描仍可能可见的时间窗口，
+    // 避免长集弹幕在 Android 手机上每帧遍历整集布局。
+    int first = 0;
+    int last = layouts.length;
+    while (first < last) {
+      final int middle = (first + last) ~/ 2;
+      final _CueLayout layout = layouts[middle];
+      final double end = layout.cue.offsetMs.toDouble() + travelMs;
+      if (end < ms) {
+        first = middle + 1;
+      } else {
+        last = middle;
+      }
+    }
+    for (int index = first; index < layouts.length; index++) {
+      final _CueLayout layout = layouts[index];
       final double start = layout.cue.offsetMs.toDouble();
-      if (ms < start || ms > start + travelMs) {
+      if (ms < start) {
+        break;
+      }
+      if (ms > start + travelMs) {
         continue;
       }
       final double x;
