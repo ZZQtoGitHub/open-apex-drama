@@ -69,3 +69,7 @@ app.*.map.json
 
 # macOS 打包产物
 /macos/Flutter/ephemeral/
+
+# Rust host tests and cross-compiled Android libraries
+/rust/target/
+/android/app/rust-jni/

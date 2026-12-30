@@ -6,6 +6,7 @@ import 'package:flutter/scheduler.dart';
 
 import '../app_state/danmaku_prefs.dart';
 import '../models/danmaku_cue.dart';
+import '../player/danmaku_scheduler.dart';
 
 part 'danmaku_layer_painter.dart';
 
@@ -142,9 +143,6 @@ class _DanmakuLayerState extends State<DanmakuLayer>
   DanmakuArea? _preparedArea;
   double? _preparedFontSize;
   Duration? _preparedTravel;
-
-  /// 同一轨道内两条滚动弹幕的最小水平间距（像素）。
-  static const double _laneGapPx = 24;
 
   /// 弹幕只占视频顶部/底部这一比例的区域，不铺满画面。
   static const double _laneBandFraction = 0.35;
@@ -343,12 +341,6 @@ class _DanmakuLayerState extends State<DanmakuLayer>
         _preparedTravel == widget.travel) {
       return;
     }
-    _preparedSize = size;
-    _preparedCues = widget.cues;
-    _preparedArea = widget.area;
-    _preparedFontSize = widget.fontSize;
-    _preparedTravel = widget.travel;
-
     final bool fixed = widget.area != DanmakuArea.scroll;
     final int travelMs = widget.travel.inMilliseconds;
     final double lineHeight = widget.fontSize * 1.15 + 8;
@@ -357,75 +349,80 @@ class _DanmakuLayerState extends State<DanmakuLayer>
       1,
       math.min(_maxLanes, (bandHeight / lineHeight).floor()),
     );
-    final List<_Lane> laneStates = List<_Lane>.generate(lanes, (_) => _Lane());
     final List<_CueLayout> out = <_CueLayout>[];
     final List<DanmakuCue> cues = List<DanmakuCue>.of(widget.cues)
       ..sort((DanmakuCue a, DanmakuCue b) => a.offsetMs.compareTo(b.offsetMs));
-
-    for (final DanmakuCue cue in cues) {
-      final TextPainter painter = TextPainter(
-        text: TextSpan(
-          text: cue.text,
-          style: TextStyle(
-            fontSize: widget.fontSize,
-            height: 1.15,
-            fontWeight: FontWeight.w600,
-            color: Colors.white,
-            shadows: const <Shadow>[
-              Shadow(color: Color(0xCC000000), blurRadius: 3),
-            ],
-          ),
-        ),
-        maxLines: 1,
-        ellipsis: '…',
-        textDirection: TextDirection.ltr,
-      )..layout(maxWidth: size.width * 0.75);
-      if (painter.width <= 0) {
-        painter.dispose();
-        continue;
-      }
-
-      // 找一条真正能放下的轨道；全满就丢弃这一条，绝不强行叠字。
-      int lane = -1;
-      for (int i = 0; i < lanes; i++) {
-        final _Lane state = laneStates[i];
-        if (!state.occupied) {
-          lane = i;
-          break;
+    final scheduler = DanmakuScheduler(
+      lanes: lanes,
+      travelMs: travelMs,
+      viewport: size.width,
+      fixed: fixed,
+    );
+    final painters = <TextPainter>[];
+    final batch = <MeasuredCue>[];
+    try {
+      for (
+        int start = 0;
+        start < cues.length;
+        start += DanmakuScheduler.batchSize
+      ) {
+        final end = math.min(start + DanmakuScheduler.batchSize, cues.length);
+        for (int i = start; i < end; i++) {
+          final cue = cues[i];
+          final painter = TextPainter(
+            text: TextSpan(
+              text: cue.text,
+              style: TextStyle(
+                fontSize: widget.fontSize,
+                height: 1.15,
+                fontWeight: FontWeight.w600,
+                color: Colors.white,
+                shadows: const <Shadow>[
+                  Shadow(color: Color(0xCC000000), blurRadius: 3),
+                ],
+              ),
+            ),
+            maxLines: 1,
+            ellipsis: '…',
+            textDirection: TextDirection.ltr,
+          );
+          painters.add(painter);
+          painter.layout(maxWidth: size.width * 0.75);
+          batch.add((offsetMs: cue.offsetMs, width: painter.width));
         }
-        if (fixed) {
-          // 停留式弹幕占满整个显示时长。
-          if (cue.offsetMs - state.startMs >= travelMs) {
-            lane = i;
-            break;
+        final assigned = scheduler.assign(batch);
+        for (int i = 0; i < assigned.length; i++) {
+          final lane = assigned[i];
+          if (lane < 0) {
+            painters[i].dispose();
+            continue;
           }
-        } else {
-          // 按文字宽度和速度算：上一条的尾巴至少离开右边距 [_laneGapPx]
-          // 才允许下一条进入，避免长弹幕在右侧撞在一起。
-          final double clearMs =
-              (state.width + _laneGapPx) *
-              travelMs /
-              (size.width + state.width);
-          if (cue.offsetMs - state.startMs >= clearMs) {
-            lane = i;
-            break;
-          }
+          final top = widget.area == DanmakuArea.bottom
+              ? size.height - (lane + 1) * lineHeight - 2
+              : lane * lineHeight + 2;
+          out.add(
+            _CueLayout(cue: cues[start + i], painter: painters[i], top: top),
+          );
         }
+        painters.clear();
+        batch.clear();
       }
-      if (lane < 0) {
+    } catch (_) {
+      for (final painter in painters) {
         painter.dispose();
-        continue;
       }
-
-      laneStates[lane]
-        ..occupied = true
-        ..startMs = cue.offsetMs
-        ..width = painter.width;
-      final double top = widget.area == DanmakuArea.bottom
-          ? size.height - (lane + 1) * lineHeight - 2
-          : lane * lineHeight + 2;
-      out.add(_CueLayout(cue: cue, painter: painter, top: top));
+      for (final layout in out) {
+        layout.painter.dispose();
+      }
+      rethrow;
+    } finally {
+      scheduler.dispose();
     }
+    _preparedSize = size;
+    _preparedCues = widget.cues;
+    _preparedArea = widget.area;
+    _preparedFontSize = widget.fontSize;
+    _preparedTravel = widget.travel;
     for (final _CueLayout old in _layouts) {
       old.painter.dispose();
     }

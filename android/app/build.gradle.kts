@@ -14,6 +14,13 @@ val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
 // 独立性能测试包；默认关闭，不改变正式包的标识和签名策略。
 val apexCoexist = providers.gradleProperty("apexCoexist").orNull == "true"
+val apexRust = providers.gradleProperty("apexRust").orNull == "true"
+if (apexRust) {
+    require(apexCoexist && !keystorePropertiesFile.exists()) {
+        "Rust preview requires isolated test signing and coexist mode"
+    }
+    require(file("rust-jni/arm64-v8a/libapex_core.so").isFile) { "Build the Rust core first" }
+}
 if (keystorePropertiesFile.exists()) {
     // 必须按 UTF-8 读：keystore 路径可能含中文，Properties 默认 ISO-8859-1 会乱码。
     keystoreProperties.load(
@@ -26,6 +33,10 @@ android {
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
+    if (apexRust) {
+        sourceSets.getByName("main").jniLibs.srcDir("rust-jni")
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -33,8 +44,16 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = if (apexCoexist) "com.apex.apexduanju.perf" else "com.apex.apexduanju"
-        manifestPlaceholders["apexAppLabel"] = if (apexCoexist) "ApexDrama 性能版" else "ApexDrama"
+        applicationId = when {
+            apexRust -> "com.apex.apexduanju.rust"
+            apexCoexist -> "com.apex.apexduanju.perf"
+            else -> "com.apex.apexduanju"
+        }
+        manifestPlaceholders["apexAppLabel"] = when {
+            apexRust -> "ApexDrama Rust"
+            apexCoexist -> "ApexDrama 性能版"
+            else -> "ApexDrama"
+        }
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
