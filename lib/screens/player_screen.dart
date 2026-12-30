@@ -935,6 +935,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _showControls();
   }
 
+  void _onMiniMouseExit(PointerExitEvent event) {
+    // 小窗中央按钮会遮住画面。移出即淡出，但按住、拖进度、暂停等仍需保留。
+    if (event.kind == PointerDeviceKind.mouse && _canAutoHideControls) {
+      _hideControlsNow();
+    }
+  }
+
   /// 片尾暂停的补弹：先压一小会儿，等 completed 确认是否进入自动连播。
   ///
   /// 若 350ms 内没有进入连播过渡（用户拖到片尾后暂停），说明这次暂停不会
@@ -5325,6 +5332,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             // - 长按左/右半屏持续快退/快进，左右滑拖动进度（竞技场里按住不动
             //   → 长press 胜出，先滑动 → drag 胜出，与上/下滑切集天然互斥）。
             body: MouseRegion(
+              onEnter: _miniPlayer ? _onMouseHover : null,
+              onExit: _miniPlayer ? _onMiniMouseExit : null,
               onHover: _onMouseHover,
               cursor: hideCursor
                   ? SystemMouseCursors.none

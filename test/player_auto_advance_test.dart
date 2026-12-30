@@ -219,6 +219,48 @@ void main() {
     await settle(tester);
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+  testWidgets('小窗播放时鼠标离开即收起、进入即显示，按住和暂停仍常显', (tester) async {
+    const channel = MethodChannel('apexduanju/mini_player');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await pumpPlayer(tester);
+    final player = created.single;
+    player.emitVideoSize(1280, 720);
+    await player.play();
+    await tester.pump();
+    const inside = Offset(460, 300);
+    const outside = Offset(-20, 300);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: inside);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(outside);
+    await tester.pump();
+    expect(controlsOpacity(tester), 1, reason: '主窗口仍走普通超时');
+    await tester.tap(find.byTooltip('打开小窗').first);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('返回播放窗口'), findsOneWidget);
+    await mouse.moveTo(inside);
+    await tester.pump();
+    await mouse.moveTo(outside);
+    await tester.pump();
+    expect(controlsOpacity(tester), 0);
+    await mouse.moveTo(inside);
+    await tester.pump();
+    expect(controlsOpacity(tester), 1);
+    final held = await tester.startGesture(const Offset(500, 250));
+    await mouse.moveTo(outside);
+    await tester.pump();
+    expect(controlsOpacity(tester), 1, reason: '按住时不能隐藏');
+    await held.cancel();
+    await player.pause();
+    await tester.pump();
+    await mouse.moveTo(inside);
+    await mouse.moveTo(outside);
+    await tester.pump(const Duration(seconds: 4));
+    expect(controlsOpacity(tester), 1, reason: '暂停期间保留恢复入口');
+  }, variant: TargetPlatformVariant({TargetPlatform.windows, TargetPlatform.macOS}));
+
   testWidgets('桌面全屏鼠标随控制层隐藏和唤醒', (tester) async {
     const channel = MethodChannel('window_manager');
     final messenger = tester.binding.defaultBinaryMessenger;
