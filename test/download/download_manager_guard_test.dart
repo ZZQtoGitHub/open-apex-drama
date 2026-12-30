@@ -29,7 +29,9 @@ class _SpyRepository implements PlaybackRepository {
   void invalidate(String episodeId) {}
 
   @override
-  Future<List<DanmakuCue>> danmaku(String seriesId, String episodeId) async =>
+  Future<List<DanmakuCue>> danmaku(
+    String seriesId, String episodeId, {bool Function()? isCurrent}
+  ) async =>
       const <DanmakuCue>[];
 }
 

@@ -1675,7 +1675,9 @@ class _ThirtyEpisodePlaybackRepository implements PlaybackRepository {
       resolve(episodeId);
 
   @override
-  Future<List<DanmakuCue>> danmaku(String seriesId, String episodeId) async {
+  Future<List<DanmakuCue>> danmaku(
+    String seriesId, String episodeId, {bool Function()? isCurrent}
+  ) async {
     return const <DanmakuCue>[];
   }
 }

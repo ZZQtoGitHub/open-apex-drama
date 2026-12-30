@@ -46,13 +46,57 @@ void main() {
 
     await _swipeNext(tester);
     expect(next.state.playing, isFalse);
+    expect(players, hasLength(2), reason: '旧路尚未回收，不能分配第三路');
 
     mute.complete();
     await _advance(tester);
 
     expect(old.state.playing, isFalse);
+    expect(old.disposed, isTrue);
     expect(next.state.playing, isTrue);
+    expect(players.where((p) => !p.disposed), hasLength(2));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('静音交接中退后台，已就绪的新页不抢播，回来仍能启动', (tester) async {
+    final mute = Completer<void>();
+    final old = _DelayedMutePlayer();
+    final players = await _mountFeed(tester, old);
+    old.nextMute = mute.future;
+    await _swipeNext(tester);
+    final next = players[1];
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    addTearDown(() => lifecycle(AppLifecycleState.resumed));
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.paused);
+    mute.complete();
+    await _advance(tester);
+    expect(next.calls, isNot(contains('play')));
+    expect(players, hasLength(2));
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    await _advance(tester);
+    expect(next.calls.where((c) => c == 'play'), hasLength(1));
+    expect(players.where((p) => p.state.playing), [next]);
+  });
+
+  testWidgets('旧页回收受阻时再滑一页，过期的预热不分配也不抢播', (tester) async {
+    final mute = Completer<void>();
+    final old = _DelayedMutePlayer();
+    final players = await _mountFeed(tester, old);
+    old.nextMute = mute.future;
+    await _swipeNext(tester);
+    await tester.fling(find.byType(PageView), const Offset(0, -720), 1800);
+    await _advance(tester);
+    expect(players, hasLength(2));
+    mute.complete();
+    await _advance(tester);
+    expect(players, hasLength(4));
+    expect(players[1].calls, isNot(contains('play')));
+    expect(players.take(2).every((p) => p.disposed), isTrue);
+    expect(players.where((p) => p.state.playing), [players[2]]);
   });
 }
 

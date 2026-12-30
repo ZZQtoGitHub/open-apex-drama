@@ -58,6 +58,7 @@ class _RecoveryRepository extends MockPlaybackRepository {
   final Completer<List<DanmakuCue>>? pendingCues;
   final List<String> invalidated = <String>[];
   final List<String> cueRequests = <String>[];
+  final cueChecks = <bool Function()>[];
 
   @override
   Future<PlaybackBundle> resolve(String episodeId) async => PlaybackBundle(
@@ -71,8 +72,11 @@ class _RecoveryRepository extends MockPlaybackRepository {
   void invalidate(String episodeId) => invalidated.add(episodeId);
 
   @override
-  Future<List<DanmakuCue>> danmaku(String seriesId, String episodeId) {
+  Future<List<DanmakuCue>> danmaku(
+    String seriesId, String episodeId, {bool Function()? isCurrent}
+  ) {
     cueRequests.add(episodeId);
+    if (isCurrent != null) cueChecks.add(isCurrent);
     return pendingCues?.future ?? super.danmaku(seriesId, episodeId);
   }
 }
@@ -99,8 +103,9 @@ class _BackupPlaybackRepository implements PlaybackRepository {
   void invalidate(String episodeId) {}
 
   @override
-  Future<List<DanmakuCue>> danmaku(String seriesId, String episodeId) =>
-      _base.danmaku(seriesId, episodeId);
+  Future<List<DanmakuCue>> danmaku(
+    String seriesId, String episodeId, {bool Function()? isCurrent}
+  ) => _base.danmaku(seriesId, episodeId, isCurrent: isCurrent);
 }
 
 /// 首次解析正常，后续解析全部抛业务异常，用于模拟播放中断网 / 上游抖动。
@@ -136,8 +141,9 @@ class _FailAfterFirstResolveRepository implements PlaybackRepository {
   void invalidate(String episodeId) {}
 
   @override
-  Future<List<DanmakuCue>> danmaku(String seriesId, String episodeId) =>
-      _base.danmaku(seriesId, episodeId);
+  Future<List<DanmakuCue>> danmaku(
+    String seriesId, String episodeId, {bool Function()? isCurrent}
+  ) => _base.danmaku(seriesId, episodeId, isCurrent: isCurrent);
 }
 
 void main() {
@@ -402,6 +408,81 @@ void main() {
     expect(repo.cueRequests, hasLength(1));
     cues.complete(const <DanmakuCue>[]);
     await tester.pump();
+  });
+
+  testWidgets('同集重开复用非空弹幕，连播换集不能沿用旧弹幕', (tester) async {
+    final previous = danmakuEnabledNotifier.value;
+    addTearDown(() => danmakuEnabledNotifier.value = previous);
+    danmakuEnabledNotifier.value = true;
+    final cues = Completer<List<DanmakuCue>>()
+      ..complete(const [DanmakuCue(text: '第一集', offsetMs: 999)]);
+    final repo = _RecoveryRepository(pendingCues: cues);
+    final player = await pumpStream(tester, repo);
+    player.fail();
+    await settleOpen(tester);
+    expect(player.opens, hasLength(2));
+    expect(repo.cueRequests, hasLength(1));
+    player.emitEpisodeEnd();
+    await settleOpen(tester);
+    expect(repo.cueRequests, ['${mockHero.id}-ep1', '${mockHero.id}-ep2']);
+    expect(repo.cueChecks.first(), isFalse);
+  });
+
+  testWidgets('后台作废在途弹幕，回来只补当前一集；关弹幕与退页也能中止', (tester) async {
+    final previous = danmakuEnabledNotifier.value;
+    addTearDown(() => danmakuEnabledNotifier.value = previous);
+    danmakuEnabledNotifier.value = true;
+    final cues = Completer<List<DanmakuCue>>();
+    final repo = _RecoveryRepository(pendingCues: cues);
+    await pumpStream(tester, repo);
+    expect(repo.cueChecks.single(), isTrue);
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    addTearDown(() => lifecycle(AppLifecycleState.resumed));
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.paused);
+    expect(repo.cueChecks.single(), isFalse);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(repo.cueChecks, hasLength(2));
+    expect(repo.cueChecks.last(), isTrue);
+    await tester.tap(find.byIcon(Icons.subtitles_rounded));
+    await tester.pump();
+    expect(repo.cueChecks.last(), isFalse);
+    await tester.tap(find.byIcon(Icons.subtitles_off_rounded));
+    await tester.pump();
+    expect(repo.cueChecks, hasLength(3));
+    await tester.pumpWidget(const SizedBox());
+    expect(repo.cueChecks.last(), isFalse);
+    cues.complete(const []);
+    await tester.pump();
+  });
+
+  testWidgets('后台断流先不取址，回前台恢复同一进度但不自行播放', (tester) async {
+    final repo = _RecoveryRepository();
+    final player = await pumpStream(tester, repo);
+    const at = Duration(seconds: 17);
+    player.tickPosition(at);
+    await tester.pump();
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    addTearDown(() => lifecycle(AppLifecycleState.resumed));
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.paused);
+    player.fail();
+    await tester.pump(const Duration(seconds: 60));
+    expect(player.opens, hasLength(1));
+    expect(repo.invalidated, isEmpty);
+    expect(player.state.playing, isFalse);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    await settleOpen(tester);
+    expect(player.opens, hasLength(2));
+    expect(player.state.position, at);
+    expect(player.state.playing, isFalse);
   });
 
   testWidgets('Android 大屏关闭弹幕仍沿用原有主动加载', (tester) async {

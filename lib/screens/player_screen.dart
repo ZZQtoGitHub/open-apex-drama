@@ -297,11 +297,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   EpisodeHeadCache? _activeHead;
   bool _headPrefetchAttempted = false;
 
-  /// 桌面端无缝连播：下一集预加载播放器（静音、暂停在首帧）。
-  ///
-  /// 只在这台机器是桌面、且没有注入假播放器（测试 / 嵌入）时启用：
-  /// Android 的 `mediacodec_embed` 不能共存两路 Surface，桌面 texture
-  /// 管线则可以，切集时直接换纹理，不用重新 open 当前播放器。
+  /// Android 与桌面无缝连播：第二路静音、暂停在首帧。
   Player? _preloadPlayer;
   VideoController? _preloadController;
   int? _preloadEpisode;
@@ -309,6 +305,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   StreamInfo? _preloadStream;
   bool _preloading = false;
   int _preloadGeneration = 0;
+  int _retiringPlayers = 0;
+  Duration? _preloadStartedAt;
+  Completer<void>? _preloadFrameWait;
+  bool _androidHidden = false;
+  Completer<void>? _foregroundWait;
+  int? _deferredPlayToken;
+  int? _deferredEndToken;
+  VoidCallback? _deferredStreamRetry;
   Timer? _backgroundTrim;
   Timer? _pressureCooldown;
 
@@ -326,11 +330,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// `player.screenshot()` 的解码帧——后者在呈现黑屏时仍能截到画面，会漏判。
   final GlobalKey _videoLayerBoundaryKey = GlobalKey();
 
-  /// Windows 和 Android 共用片尾窗口，其余桌面平台保留 8 秒窗口。
-  Duration get _preloadLead =>
-      _isWindowsPlatform || defaultTargetPlatform == TargetPlatform.android
-          ? _nextEpisodeLead
-          : const Duration(seconds: 8);
+  // 视频参数只依赖 controller。控制层变化时复用同一 Video 配置，不重建
+  // media_kit 子树。弱键不会延长已退役 controller / 播放器的生命周期。
+  final _videoViews = Expando<Video>();
+
+  Video _videoView(VideoController controller) =>
+      _videoViews[controller] ??= Video(
+        key: ValueKey<VideoController>(controller),
+        controller: controller,
+        controls: NoVideoControls,
+        fit: BoxFit.contain,
+      );
+
+  Duration get _preloadLead {
+    if (_isWindowsPlatform) return _nextEpisodeLead;
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return androidDecoderLead(_holdSpeedActive ? _activeHoldRate : _rate);
+    }
+    return const Duration(seconds: 8);
+  }
   static const Duration _preloadMinRemaining = Duration(seconds: 1);
 
   /// 连播过渡兜底：解析挂住 / bytevc2 重试时不能一直“冻结帧 + 无控件”。
@@ -394,7 +412,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 切换自动连播：本页状态 + 全局偏好一起改，设置页与下次启动都跟着变。
   void _setAutoPlay(bool value) {
     setState(() => _autoPlay = value);
-    if (!value) _cancelNextHead();
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      _syncAdvanceResources();
+    } else if (!value) {
+      _cancelNextHead();
+    }
     unawaited(saveAutoPlay(value));
   }
 
@@ -471,6 +493,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 当前集的弹幕与开关。弹幕是锦上添花：拉取失败就当没有，不影响播放。
   List<DanmakuCue> _danmakuCues = const <DanmakuCue>[];
+  (String, String)? _loadedDanmaku;
   (String, String)? _pendingDanmaku;
   (String, String)? _deferredDanmaku;
   int _danmakuGeneration = 0;
@@ -915,6 +938,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 软解或黑帧，由探针与截图判定回退并关本场门禁（#149+#150）。
   bool get _seamlessPreloadEnabled =>
       seamlessPreloadEnabledForPlatform(defaultTargetPlatform) &&
+      (defaultTargetPlatform != TargetPlatform.android ||
+          _outputMode == VideoOutputMode.embed) &&
       !_texturePreloadDisabled &&
       widget.environment.platformPlayerFactory == null &&
       _prefetchEnabled;
@@ -1253,10 +1278,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 播放状态流回调：维护 [_playing] 并驱动控制层自动隐藏。
   void _onPlayingChanged(bool playing) {
+    if (playing && _androidHidden && _cast == null &&
+        _mainDisposal == null && !_sleepTimerClosing) {
+      // 离开前台时已发出、之后才完成的 play 也要收回。
+      unawaited(_player?.pause().catchError((Object _) {}));
+    }
     final bool wasPlaying = _playing;
     _playing = playing;
     if (playing) {
-      if (!_loading) _resumeOnRecovery = true;
+      if (!_loading && !_androidHidden) _resumeOnRecovery = true;
       _switchKeepsControlsHidden = false;
       _pendingControlsReveal?.cancel();
       _pendingControlsReveal = null;
@@ -1333,6 +1363,78 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (attached) setState(() {});
   }
 
+  void _syncAdvanceResources() {
+    if (!_autoAdvanceExpected) {
+      _releaseStandby();
+    } else if (!_loading && _cast == null) {
+      unawaited(_prefetchNext());
+    }
+  }
+
+  // 上一次开流若已走到等待 Surface、取址或设参，不能在退后台后继续
+  // 发起下一步重活。恢复和作废都唤醒等待方，由它复查自己的启动令牌。
+  void _wakeBoot() {
+    _foregroundWait?.complete();
+    _foregroundWait = null;
+  }
+
+  // 只在真正不可见时停工作，不把通知栏、权限弹窗当成退后台。保留
+  // 正片和投屏服务；显式暂停的本集不因回到前台自动播放。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (defaultTargetPlatform != TargetPlatform.android ||
+        _disposing || _sleepTimerClosing) {
+      return;
+    }
+    if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      if (_androidHidden) return;
+      _androidHidden = true;
+      _stallTimer?.cancel();
+      _stallTimer = null;
+      _health.reset();
+      _deferPendingDanmaku();
+      _cancelNextHead();
+      if (_preloading) _disposePreload();
+      _backgroundTrim ??= Timer(const Duration(seconds: 8), _releaseStandby);
+      final player = _player;
+      // 已开播的一集回前台仍是暂停态，迟到的断流或缓冲超时也不能抢播。
+      if (!_loading && _cast == null) _resumeOnRecovery = false;
+      if (player != null && _cast == null && _mainDisposal == null &&
+          player.state.playing) {
+        unawaited(player.pause().catchError((Object _) {}));
+      }
+      return;
+    }
+    if (state != AppLifecycleState.resumed || !_androidHidden) return;
+    _androidHidden = false;
+    _wakeBoot();
+    _backgroundTrim?.cancel();
+    _backgroundTrim = null;
+    _startStallTimer();
+    final player = _player;
+    final play = _deferredPlayToken == _bootToken;
+    final advance = _deferredEndToken == _bootToken;
+    final retry = _deferredStreamRetry;
+    _deferredStreamRetry = null;
+    _deferredPlayToken = _deferredEndToken = null;
+    if (player == null || _cast != null || _mainDisposal != null) return;
+    if (advance && player.state.completed) {
+      _onStreamCompleted();
+      return;
+    }
+    if (retry != null && _error == null) {
+      retry();
+      return;
+    }
+    if (_loading || _error != null) return;
+    if (play && _resumeOnRecovery && !player.state.completed) {
+      unawaited(player.play().catchError((Object _) {}));
+    }
+    _resumeDeferredDanmaku();
+    if (play || player.state.playing) unawaited(_prefetchNext());
+  }
+
   @override
   void didHaveMemoryPressure() {
     if (defaultTargetPlatform != TargetPlatform.android) return;
@@ -1348,12 +1450,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void initState() {
     super.initState();
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _androidHidden = defaultTargetPlatform == TargetPlatform.android &&
+        (lifecycle == AppLifecycleState.paused || lifecycle == AppLifecycleState.hidden);
     WidgetsBinding.instance.addObserver(this);
     _history = ref.read(historyProvider.notifier);
     _lifecycle = AppLifecycleListener(
       onShow: () {
-        _backgroundTrim?.cancel();
-        _backgroundTrim = null;
         if (_controlsLocked) {
           _cancelControlsHide();
           _pendingControlsReveal?.cancel();
@@ -1369,9 +1472,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       // 息屏 / 最小化：落盘失败只记日志，不能反过来打断应用生命周期回调。
       onHide: () {
         _cancelNextHead();
-        if (defaultTargetPlatform == TargetPlatform.android) {
-          _backgroundTrim ??= Timer(const Duration(seconds: 8), _releaseStandby);
-        }
         _persistProgressSafe();
       },
       // 关窗请求必须等落盘完成，但落盘失败也绝不能取消退出。
@@ -1507,6 +1607,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       previousProbe?.release();
     }
 
+    _startStallTimer();
+  }
+
+  void _startStallTimer() {
+    if (_androidHidden || _sleepTimerClosing || _disposing) return;
     // 每秒检查一次「播放中但进度不动」：网络层断流不会抛 error，
     // 只能靠位置停滞发现。恢复链自身也会开流，_recoveryBusy 期间跳过。
     _stallTimer?.cancel();
@@ -1579,6 +1684,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _decodeFallbackInFlight = true;
+    if (defaultTargetPlatform == TargetPlatform.android) _releaseStandby();
     _probe?.note('player_decode_fallback', <String, Object>{
       'to_mode': VideoOutputMode.texture,
     });
@@ -1677,6 +1783,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void dispose() {
     _disposing = true;
+    _wakeBoot();
     _srCompilingShader = null;
     _srRuntime.dispose();
     _stallTimer?.cancel();
@@ -2004,24 +2111,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       unawaited(sub.cancel());
       debugPrint('[player] 开流失败: $message');
       final target = _recoveryTarget(player);
-      final resume = _resumeOnRecovery && !_bossPausedByMe;
-      if (retryDirect) {
-        // 暖片头回环失败：先复用当前 bundle 直连，再走普通恢复。
-        unawaited(_boot(
-          isRecovery: true,
-          androidAutoAdvance: true,
-          directRetryBundle: bundle,
+      void retry(bool resume) {
+        if (token != _bootToken || !_ownsMainPlayer(player) ||
+            _mainDisposal != null || _cast != null) {
+          return;
+        }
+        if (retryDirect) {
+          // 暖片头回环失败：先复用当前 bundle 直连，再走普通恢复。
+          unawaited(_boot(
+            isRecovery: true,
+            androidAutoAdvance: true,
+            directRetryBundle: bundle,
+            resumeFrom: target,
+            playWhenReady: resume,
+          ));
+          return;
+        }
+        unawaited(_runRecovery(
+          bundle: bundle,
+          stream: stream,
           resumeFrom: target,
           playWhenReady: resume,
         ));
-        return;
       }
-      unawaited(_runRecovery(
-        bundle: bundle,
-        stream: stream,
-        resumeFrom: target,
-        playWhenReady: resume,
-      ));
+      if (_androidHidden) {
+        // 后台断流不重新取址、开流或播放。仅被打断的首次起播保留播放意图。
+        final start = (_loading || _deferredPlayToken == token) &&
+            _resumeOnRecovery && !_bossPausedByMe;
+        _deferredStreamRetry = () => retry(start);
+      } else {
+        retry(_resumeOnRecovery && !_bossPausedByMe);
+      }
     });
     _cachedOpenErrorSub = sub;
   }
@@ -2048,6 +2168,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     final int token = ++_bootToken;
+    _wakeBoot();
+    _deferredStreamRetry = null;
     _resetStreamGestures();
     _lastStreamPosition = resumeFrom;
     _resumeOnRecovery = playWhenReady;
@@ -2087,6 +2209,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 本次是否复用了相邻集预解析结果（失败时丢弃缓存重试一次）。
     bool usedCachedBundle = false;
     bool superseded() => token != _bootToken || !_ownsMainPlayer(player);
+    Future<void> waitForForeground() async {
+      while (_androidHidden && !superseded()) {
+        await (_foregroundWait ??= Completer<void>()).future;
+      }
+    }
     setState(() {
       _loading = true;
       _error = null;
@@ -2095,6 +2222,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
     try {
       final PlaybackRepository repo = ref.read(playbackRepositoryProvider);
+      if (_androidHidden) await waitForForeground();
+      if (superseded()) return;
       List<EpisodeInfo> episodes;
       if (androidAutoAdvance && _episodeByNumber(_episode)?.playable == true) {
         episodes = _episodes;
@@ -2121,6 +2250,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           ];
         }
       }
+      if (_androidHidden) await waitForForeground();
       if (superseded()) {
         return; // 已有更新的启动在跑，旧结果丢弃。
       }
@@ -2218,6 +2348,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (superseded()) return;
         await Future<void>.delayed(const Duration(milliseconds: 350));
       }
+      if (_androidHidden) await waitForForeground();
       if (superseded()) {
         return; // 等待期间退出或已被取代：保持销毁状态，不再 open。
       }
@@ -2266,6 +2397,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       if (superseded()) return;
       await _configureWindowsAudio(player);
+      if (_androidHidden) await waitForForeground();
       if (superseded()) return;
       // play:false —— 不能让 open 自己起播。
       //
@@ -2336,7 +2468,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (superseded()) return;
       }
       // 位置就位之后才决定播还是停，避免"先播一瞬再跳"。
-      if (playWhenReady) {
+      if (playWhenReady && _androidHidden) {
+        // open 已经按 play:false 完成。仅补播被后台拦住的本次起播，
+        // 不改变既有视频暂停、定时关闭或用户手动暂停的语义。
+        if (!isRecovery) _deferredPlayToken = token;
+      } else if (playWhenReady) {
         if (_superResolutionSupported) {
           await _srRuntime.playUnlessBackgroundCompilePaused(player);
         } else {
@@ -2645,6 +2781,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 流自然播完：定时选了「播完本集」就退出，否则按自动播放决定是否切下一集。
   void _onStreamCompleted() {
+    if (_androidHidden && !_sleepTimer.stopsAtEpisodeEnd) {
+      _deferredEndToken = _bootToken;
+      return;
+    }
     final EpisodeEndAction action = episodeEndAction(
       autoPlay: _autoPlay,
       sleepTimerStopsAtEpisodeEnd: _sleepTimer.stopsAtEpisodeEnd,
@@ -2677,6 +2817,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted || _route?.isActive != true || token != _bootToken ||
           !_autoPlay || _sleepTimer.stopsAtEpisodeEnd || _sleepTimerClosing ||
           _player?.state.completed != true) {
+        return;
+      }
+      if (_androidHidden) {
+        _deferredEndToken = token;
         return;
       }
       final current = seasons.where((s) => s.seriesId == _seriesId).firstOrNull;
@@ -2778,6 +2922,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     } else {
       _sleepTimer.startCountdown(option.duration);
     }
+    if (defaultTargetPlatform == TargetPlatform.android) _syncAdvanceResources();
     debugPrint('[player] 定时关闭：${option.label}');
     _showPlayerSnackBar(sleepTimerFeedback(option));
   }
@@ -2808,13 +2953,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _sleepTimerClosing = true;
+    _wakeBoot();
     debugPrint('[player] 定时关闭到点：停止播放并退出');
     // 先解除定时：到点后不再处于任何模式，入口随之恢复成未开启的样子。
     _sleepTimer.cancel();
     // 作废还在路上的启动（例如刚触发的自动连播）：退场的 180ms 里本页仍
     // mounted，不作废的话它会把下一集开流。
     _bootToken++;
-    _cancelNextHead();
+    _stallTimer?.cancel();
+    _releaseStandby();
     _persistProgress(force: true);
     unawaited(_stopPlayback());
     // 用户刚好自己按了返回（路由已在退场）时不再提示，也不再多 pop 一次。
@@ -3581,33 +3728,56 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 拉取这一集的弹幕；失败或切集后返回的旧结果直接丢弃。
   Future<void> _loadDanmaku(String episodeId) async {
     final String seriesId = _seriesId;
+    final int episode = _episode;
     final target = (seriesId, episodeId);
     final bool phone = _isAndroidPhone;
-    // 同集切画质、自动恢复时，只合并仍在途的同一请求，不缓存空结果或错误。
-    if (phone && _pendingDanmaku == target) return;
+    // 仅复用本页本集正在显示的非空结果，不建跨集缓存，也不缓存失败。
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        (_pendingDanmaku == target || _loadedDanmaku == target)) {
+      return;
+    }
     final int generation = ++_danmakuGeneration;
     _pendingDanmaku = null;
     _deferredDanmaku = null;
+    _loadedDanmaku = null;
     if (_danmakuCues.isNotEmpty) {
       setState(() => _danmakuCues = const <DanmakuCue>[]);
     }
-    if (phone && !_danmakuOn) {
+    if (_androidHidden || (phone && !_danmakuOn)) {
       // 只保留当前集标识；若折叠屏展开，打开开关时仍需补拉这次延期的请求。
       _deferredDanmaku = target;
       return;
     }
     _pendingDanmaku = target;
+    // 同集重开会暂时清空 _resolvedEpisodeId；不能因此误杀同集在途请求。
+    bool current() => mounted && !_disposing && !_sleepTimerClosing &&
+        generation == _danmakuGeneration && _seriesId == seriesId &&
+        _episode == episode && (_resolvedEpisodeId == episodeId ||
+            (_loading && _resolvedEpisodeId.isEmpty));
     try {
       final List<DanmakuCue> cues = await ref
           .read(playbackRepositoryProvider)
-          .danmaku(seriesId, episodeId);
-      if (!mounted || generation != _danmakuGeneration ||
-          _seriesId != seriesId || _resolvedEpisodeId != episodeId) {
-        return;
+          .danmaku(seriesId, episodeId, isCurrent: current);
+      if (current() && cues.isNotEmpty) {
+        _loadedDanmaku = target;
+        setState(() => _danmakuCues = cues);
       }
-      if (cues.isNotEmpty) setState(() => _danmakuCues = cues);
     } finally {
       if (generation == _danmakuGeneration) _pendingDanmaku = null;
+    }
+  }
+
+  void _deferPendingDanmaku() {
+    if (_pendingDanmaku == null) return;
+    _danmakuGeneration++;
+    _deferredDanmaku = _pendingDanmaku;
+    _pendingDanmaku = null;
+  }
+
+  void _resumeDeferredDanmaku() {
+    if (!_androidHidden && (_danmakuOn || !_isAndroidPhone) &&
+        _deferredDanmaku == (_seriesId, _resolvedEpisodeId)) {
+      unawaited(_loadDanmaku(_resolvedEpisodeId));
     }
   }
 
@@ -3615,8 +3785,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _toggleDanmaku() {
     setState(() => _danmakuOn = !_danmakuOn);
     unawaited(saveDanmakuEnabled(_danmakuOn));
-    if (_danmakuOn && _deferredDanmaku == (_seriesId, _resolvedEpisodeId)) {
-      unawaited(_loadDanmaku(_resolvedEpisodeId));
+    if (!_danmakuOn && _isAndroidPhone) {
+      _deferPendingDanmaku();
+    } else {
+      _resumeDeferredDanmaku();
     }
   }
 
@@ -4323,7 +4495,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 连播都要现场取址（一次网络往返 + 可能的 1s/3s/6s 重试），换集明显卡顿。
   Future<void> _prefetchNext() async {
     // 在途预解析的 finally 仍可能触发排队补跑，退页后不要再读 ref 或发请求。
-    if (!mounted || _disposing || _sleepTimerClosing || !_prefetchEnabled) {
+    if (!mounted || _disposing || _sleepTimerClosing || !_prefetchEnabled ||
+        _androidHidden || (defaultTargetPlatform == TargetPlatform.android &&
+            (!_autoAdvanceExpected || _cast != null))) {
       return;
     }
     final int next = nextPreloadEpisode(_episode, _episodeCount);
@@ -4347,10 +4521,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (info == null) {
         return;
       }
+      // 已下载时直接走 _boot 的本地优先分支；不在字段里保存可能被删除
+      // 的文件 URI，也不为离线连播发起额外 SDK 取址或在线第二路。
+      if (defaultTargetPlatform == TargetPlatform.android &&
+          _localBundleIfDownloaded(seriesId, info.id) != null) {
+        _preloadFailedEpisode = next;
+        return;
+      }
       final PlaybackBundle bundle = await ref
           .read(playbackRepositoryProvider)
           .resolve(info.id);
-      if (!mounted || _disposing || _sleepTimerClosing) {
+      if (!mounted || _disposing || _sleepTimerClosing || _cast != null) {
         return;
       }
       if (_episode != next - 1 || seriesId != _seriesId || !_prefetchEnabled) {
@@ -4384,6 +4565,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _maybePrefetchAndroidHead(Player player, Duration position) {
     if (defaultTargetPlatform != TargetPlatform.android ||
+        _androidHidden || _retiringPlayers > 0 ||
+        (_seamlessPreloadEnabled && _preloadFailedEpisode != _episode + 1) ||
         _pressureCooldown != null ||
         _controller == null ||
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
@@ -4457,7 +4640,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 先只在前台备下一集，回前台后位置回调自然补上（issue #149）。
     if (defaultTargetPlatform == TargetPlatform.android &&
         (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
-            _cast != null || _sleepTimerClosing)) {
+            _androidHidden || _retiringPlayers > 0 || _mainDisposal != null ||
+            _cast != null || _sleepTimerClosing || _decodeFallbackInFlight)) {
       return;
     }
     final Player? player = _player;
@@ -4471,15 +4655,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final Duration remaining = total - position;
     // 已经有预加载：只在用户明显往回拖（离开片尾窗口）时释放，
     // 片尾那一刻 remaining 归零不能误释放。
-    if (_preloadPlayer != null) {
-      if (remaining > _preloadLead + const Duration(seconds: 2)) {
-        _disposePreload();
+    if (_preloadPlayer != null || _preloading) {
+      // 以开始预热时的位置为准，避免用户松开长按倍速时立即销毁再重建。
+      // 取址或等待首帧时回拖也要使这一代失效，不让迟到的预热占着资源。
+      final android = defaultTargetPlatform == TargetPlatform.android;
+      final limit = android ? _preloadStartedAt : _preloadLead;
+      if (limit != null && remaining > limit + const Duration(seconds: 2) &&
+          (android || _preloadPlayer != null)) {
+        _releaseStandby();
       }
       return;
     }
     // 主路缓冲时不抢带宽；已有片头下载也不再启动第二路重复拉流。
     if (defaultTargetPlatform == TargetPlatform.android &&
-        (player.state.buffering || _nextHead != null)) {
+        (!player.state.playing || player.state.buffering || _nextHead != null)) {
       return;
     }
     if (!shouldStartPreload(
@@ -4497,6 +4686,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     )) {
       return;
     }
+    _preloadStartedAt = remaining;
     unawaited(_preloadNext());
   }
 
@@ -4514,12 +4704,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _preloading = true;
     final int generation = _preloadGeneration;
     final bool android = defaultTargetPlatform == TargetPlatform.android;
+    if (android && _localBundleIfDownloaded(_seriesId, info.id) != null) {
+      _preloadFailedEpisode = next;
+      _preloading = false;
+      return;
+    }
     // 取址、配置和开流都可能跨过切集 / 投屏 / 退后台。退出时未移交的资源
     // 仍由 finally 释放，且释放完毕前 _preloading 会挡住片头下载与重复创建。
     bool superseded() => !mounted || generation != _preloadGeneration ||
         !_seamlessPreloadEnabled || _episode != next - 1 ||
         (android &&
-            (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+            (_androidHidden || _retiringPlayers > 0 ||
+                WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
                 _cast != null || _sleepTimerClosing || !_autoAdvanceExpected));
     Player? player;
     PlayerProbe? probe;
@@ -4609,21 +4805,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         // 不把一帧未出的播放器提升上来假装无缝（issue #149）。
         await player.open(Media(chosen.url), play: false);
         if (superseded()) return;
-        final deadline = Stopwatch()..start();
-        const readyTimeout = Duration(seconds: 5);
-        while (!preloadFirstFrameReady(
-          width: player.state.width ?? 0,
-          height: player.state.height ?? 0,
-          duration: player.state.duration,
-        )) {
-          if (superseded()) return;
-          if (deadline.elapsed >= readyTimeout) {
-            probe?.note('player_preload_timeout', <String, Object>{
-              'elapsed_s': deadline.elapsed.inSeconds,
-            });
-            throw TimeoutException('片头首帧超时');
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 100));
+        try {
+          await _waitForAndroidFrame(player);
+        } on TimeoutException {
+          probe?.note('player_preload_timeout', <String, Object>{'elapsed_s': 5});
+          rethrow;
         }
       } else {
         await player.open(Media(chosen.url));
@@ -4666,6 +4852,34 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  // 订阅原生尺寸和时长事件，不再每 100ms 唤醒 Dart 轮询。先查已有状态，
+  // 订阅后再查一次；切集、退页等取消通过同一个等待对象立即唤醒调用方，
+  // 由其复查代际并在 finally 回收未移交的播放器。
+  Future<void> _waitForAndroidFrame(Player player) async {
+    bool ready() => preloadFirstFrameReady(
+      width: player.state.width ?? 0,
+      height: player.state.height ?? 0,
+      duration: player.state.duration,
+    );
+    if (ready()) return;
+    final wait = _preloadFrameWait = Completer<void>();
+    void check(Object? _) {
+      if (!wait.isCompleted && ready()) wait.complete();
+    }
+    final width = player.stream.width.listen(check);
+    final height = player.stream.height.listen(check);
+    final duration = player.stream.duration.listen(check);
+    try {
+      check(null);
+      await wait.future.timeout(const Duration(seconds: 5));
+    } finally {
+      _preloadFrameWait = null;
+      unawaited(width.cancel());
+      unawaited(height.cancel());
+      unawaited(duration.cancel());
+    }
+  }
+
   bool get _preloadReady =>
       _preloadPlayer != null &&
       _preloadController != null &&
@@ -4677,6 +4891,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _disposePreload() {
     _preloadGeneration++;
+    final wait = _preloadFrameWait;
+    if (wait != null && !wait.isCompleted) wait.complete();
+    _preloadStartedAt = null;
     final Player? player = _preloadPlayer;
     _preloadPlayer = null;
     _preloadController = null;
@@ -4686,18 +4903,31 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _preloadProbe?.release();
     _preloadProbe = null;
     if (player != null) {
-      unawaited(_stopAndDisposePreload(player));
+      unawaited(_retireVideo(player));
     }
   }
 
-  /// 先 await stop 再 dispose：两个命令都异步，直接连发会竞争。
-  Future<void> _stopAndDisposePreload(Player player) async {
+  /// 只挡住推测性预热，不让下一集正片等旧路。计数覆盖纹理交接的
+  /// 300ms 及 stop / dispose 的完整异步过程，并不代表驱动已归还显存。
+  Future<void> _retireVideo(Player player, {
+    bool promoted = false,
+    EpisodeHeadCache? oldHead,
+  }) async {
+    _retiringPlayers++;
     try {
-      await player.stop();
-    } catch (_) {}
-    try {
-      await player.dispose();
-    } catch (_) {}
+      if (promoted) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      }
+      try {
+        await player.stop();
+      } catch (_) {}
+      try {
+        await player.dispose();
+      } catch (_) {}
+    } finally {
+      _retiringPlayers--;
+      unawaited(oldHead?.close());
+    }
   }
 
   /// 把预加载播放器提升为当前集：纹理已经在画首帧，因此没有黑帧。
@@ -4713,6 +4943,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final EpisodeInfo? info = _episodeByNumber(nextEpisode);
     // 直接提升同样替换主路；旧 _boot 即使尚未返回也不能再接管界面或播放器。
     _bootToken++;
+    _wakeBoot();
+    _deferredStreamRetry = null;
     _resetStreamGestures();
     _autoAdvanceTimeout?.cancel();
     _autoAdvanceTimeout = null;
@@ -4725,6 +4957,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final PlayerProbe? promoted = _preloadProbe;
     _preloadProbe = null;
     _preloadPlayer = null;
+    _preloadStartedAt = null;
     _preloadController = null;
     _preloadEpisode = null;
     _preloadBundle = null;
@@ -4806,7 +5039,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     nextPlayer.setVolume(_muted ? 0 : _volume * 100);
     nextPlayer.setRate(_rate);
     // Windows 在第零帧暂停开流，交接时 seek 会打断已经准备好的解码管线。
-    if (!_isWindowsPlatform) unawaited(nextPlayer.seek(Duration.zero));
+    // Android 也是 play:false 备好的首帧；已经停在零点就不冲掉解码队列。
+    if (!_isWindowsPlatform && (defaultTargetPlatform != TargetPlatform.android ||
+        nextPlayer.state.position != Duration.zero || nextPlayer.state.playing ||
+        nextPlayer.state.completed)) {
+      unawaited(nextPlayer.seek(Duration.zero));
+    }
     if (_superResolutionSupported) {
       unawaited(_srRuntime.playUnlessBackgroundCompilePaused(nextPlayer));
     } else {
@@ -4829,15 +5067,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _headPrefetchAttempted = false;
     // 稍等再释放旧播放器，避免切纹理时抢音频设备。
     if (oldPlayer != null) {
-      Future<void>.delayed(const Duration(milliseconds: 300), () async {
-        try {
-          await oldPlayer.stop();
-        } catch (_) {}
-        try {
-          await oldPlayer.dispose();
-        } catch (_) {}
-        unawaited(staleHead?.close());
-      });
+      unawaited(_retireVideo(oldPlayer, promoted: true, oldHead: staleHead));
     } else {
       unawaited(staleHead?.close());
     }
@@ -4854,6 +5084,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Future<void> _checkPromotedFrame(Player player, int episode, int token) async {
     bool stillCurrent() =>
         mounted &&
+        !_androidHidden && !_disposing && !_sleepTimerClosing &&
         identical(_player, player) &&
         _episode == episode &&
         _cast == null &&
@@ -5610,14 +5841,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         if (_preloadController != null)
                           IgnorePointer(
                             child: Center(
-                              child: Video(
-                                key: ValueKey<VideoController>(
-                                  _preloadController!,
-                                ),
-                                controller: _preloadController!,
-                                controls: NoVideoControls,
-                                fit: BoxFit.contain,
-                              ),
+                              child: _videoView(_preloadController!),
                             ),
                           ),
                         // 黑底隔断：两集画幅不同时，当前集的上下黑边不会
@@ -5642,12 +5866,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             key: _videoLayerBoundaryKey,
                             child: IgnorePointer(
                               child: Center(
-                                child: Video(
-                                  key: ValueKey<VideoController>(_controller!),
-                                  controller: _controller!,
-                                  controls: NoVideoControls,
-                                  fit: BoxFit.contain,
-                                ),
+                                child: _videoView(_controller!),
                               ),
                             ),
                           ),
@@ -6579,6 +6798,13 @@ const double _swipeCommitVelocity = 800;
 const bool _kEnablePrefetch = true;
 
 const Duration _nextEpisodeLead = Duration(seconds: 30);
+
+/// 提前约 10 秒实际观看时间准备首帧，给 5 秒首帧超时和片头兜底留余量。
+/// 不缩减 30 秒的单路暖片头窗口，倍速很高时也不比原来更早占用解码器。
+@visibleForTesting
+Duration androidDecoderLead(double rate) => Duration(
+  milliseconds: (10000 * rate).round().clamp(8000, 30000),
+);
 
 @visibleForTesting
 bool shouldPrefetchAndroidHead({

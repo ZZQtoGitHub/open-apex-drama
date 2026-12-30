@@ -131,8 +131,13 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   bool _autoplayAllowed = false;
   int? _preloadingToken;
   Timer? _backgroundTrim;
+  Timer? _idleTrim;
+  // 长时间不可见仅留进度和播放意图，不保留媒体地址、解码器或纹理。
+  ({String id, Duration position, bool paused})? _bookmark;
   Timer? _pressureCooldown;
   Future<void> _audioCommands = Future<void>.value();
+  Future<void>? _lastRetirement;
+  _FeedMedia? _starting;
 
   /// 全屏播放页压在本页之上。`active` 只反映底部 Tab：播放页是盖在同一个
   /// Tab 上的路由，此时 `didUpdateWidget` 不会触发，信息流不会自己停。
@@ -163,11 +168,15 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     if (_sleepTimerStopped || !_autoplayAllowed) {
       return false;
     }
+    if (_bookmark?.paused == true && _bookmark?.id == _currentDrama()?.id) {
+      return false;
+    }
     final _FeedMedia? media = _current;
     if (media == null) {
       return _loading;
     }
-    return !media.ready || media.player.state.playing;
+    // 旧路尚在静音时，新路已就绪但 play 还在排队，并非用户暂停。
+    return !media.ready || identical(_starting, media) || media.player.state.playing;
   }
 
   /// 定时关闭退出播放页后，信息流保持安静，直到用户明确要播放。
@@ -200,8 +209,15 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     );
   }
 
-  Future<void> _retire(_FeedMedia? media) =>
-      media == null ? Future<void>.value() : _queueAudio(media.dispose);
+  Future<void> _retire(_FeedMedia? media) {
+    if (media == null) return Future<void>.value();
+    // 音频队列已串行：最后一次回收完成，之前排队的也都完成了。
+    final done = _queueAudio(media.dispose);
+    _lastRetirement = done;
+    return done.whenComplete(() {
+      if (identical(_lastRetirement, done)) _lastRetirement = null;
+    });
+  }
 
   bool _ownsAudio(_FeedMedia media) =>
       mounted &&
@@ -211,13 +227,20 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       media.ready &&
       _currentDrama()?.id == media.dramaId;
 
-  Future<void> _playCurrent(_FeedMedia media) => _queueAudio(() async {
-    if (!_ownsAudio(media)) return;
-    await media.player.setVolume(_muted ? 0 : 100);
-    if (_ownsAudio(media)) {
+  Future<void> _playCurrent(_FeedMedia media) {
+    _starting = media;
+    return _queueAudio(() async {
+      if (!_ownsAudio(media)) return;
+      await media.player.setVolume(_muted ? 0 : 100);
+      if (!_ownsAudio(media) || media.player.state.playing) return;
       await media.player.play();
-    }
-  });
+      // play 可能在退后台时才完成，补收迟到的声音。回收也在本队列中，
+      // 这里仍持有该实例，不会向已经释放的播放器下命令。
+      if (!_ownsAudio(media)) await media.player.pause();
+    }).whenComplete(() {
+      if (identical(_starting, media)) _starting = null;
+    });
+  }
 
   Future<void> _pause(_FeedMedia? media) async {
     await _queueAudio(() async {
@@ -247,6 +270,13 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   @override
   void initState() {
     super.initState();
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused) {
+        _appResumed = false;
+        _resumeOnForeground = widget.active;
+      }
+    }
     WidgetsBinding.instance.addObserver(this);
     // 桌面端方向键整页切换。HardwareKeyboard 处理器先于焦点链，
     // PageView 自身不会再把 ↓ 当成一小段滚动。
@@ -256,6 +286,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   @override
   void dispose() {
     _backgroundTrim?.cancel();
+    _idleTrim?.cancel();
     _pressureCooldown?.cancel();
     routeObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
@@ -383,6 +414,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   @override
   void didPushNext() {
     _covered = true;
+    _bookmark = null;
     _releaseFeedPlayers();
   }
 
@@ -408,11 +440,37 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       const Duration(seconds: 30),
       () => _pressureCooldown = null,
     );
-    if (!widget.active && _current != null) {
-      _releaseFeedPlayers();
+    if (!widget.active || !_appResumed) {
+      _parkPreview();
     } else {
       _dropStandby();
     }
+  }
+
+  void _scheduleIdleTrim() {
+    if (defaultTargetPlatform != TargetPlatform.android || _covered ||
+        (_current == null && !_loading)) {
+      return;
+    }
+    _idleTrim ??= Timer(const Duration(seconds: 45), _parkPreview);
+  }
+
+  void _parkPreview() {
+    _idleTrim?.cancel();
+    _idleTrim = null;
+    if (!mounted || (widget.active && _appResumed) || _covered || _playerOpen ||
+        _sleepTimerStopped) {
+      return;
+    }
+    final current = _current;
+    if (current != null && current.ready && current.dramaId == _currentDrama()?.id) {
+      _bookmark = (
+        id: current.dramaId,
+        position: current.player.state.position,
+        paused: widget.active && !_resumeOnForeground,
+      );
+    }
+    if (current != null || _loading || _next != null) _releaseFeedPlayers();
   }
 
   /// 退到后台 / 回到桌面时立即停播。
@@ -439,24 +497,36 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       if (defaultTargetPlatform == TargetPlatform.android &&
           (state == AppLifecycleState.hidden ||
               state == AppLifecycleState.paused)) {
+        // 已经不可见时不能让迟到的取址结果新建 VideoController：此时可能
+        // 没有下一帧来建立 Surface。已就绪的短暂离开仍走保留窗口。
+        if (_loading) {
+          _releaseFeedPlayers();
+        } else if (_next?.ready != true) {
+          _dropStandby();
+        }
         _backgroundTrim ??= Timer(const Duration(seconds: 8), _dropStandby);
+        _scheduleIdleTrim();
       }
       return;
     }
     _backgroundTrim?.cancel();
     _backgroundTrim = null;
+    if (widget.active) {
+      _idleTrim?.cancel();
+      _idleTrim = null;
+    }
     final bool wasResumed = _appResumed;
     final bool shouldResume = _resumeOnForeground;
     _appResumed = true;
     _resumeOnForeground = false;
-    if (!wasResumed && shouldResume) {
+    if (!wasResumed && (shouldResume || _bookmark != null)) {
       _resumeAfterForeground();
     }
   }
 
-  /// 回到前台后恢复预览（只在离开前本就在出声时调用）。
+  /// 只恢复被系统暂停的播放。若已回收，则重建预览并恢复位置与暂停意图。
   ///
-  /// 已就绪的那一路只是被暂停了（[didChangeAppLifecycleState] 不动 `_current`），
+  /// 短暂离开时已就绪的那一路只是被暂停了，
   /// 但 [_scheduleEnsureCurrent] 看到「还是同一部」会直接返回，不会重新起播，
   /// 于是画面停在暂停状态。解析 / 开流中的那一路则交给开流完成后的
   /// [_playCurrent]（它用 [_ownsAudio] 复查可见性），这里只能走统一调度，
@@ -489,6 +559,8 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   ///
   /// 页面不可见时它们只是噪音：占着 mpv 实例和视频输出纹理，CPU 也降不下来。
   void _releaseFeedPlayers() {
+    _idleTrim?.cancel();
+    _idleTrim = null;
     final _FeedMedia? current = _current;
     final _FeedMedia? preload = _next;
     final _FeedMedia? pending = _pending;
@@ -500,9 +572,10 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     // _loading 复位；不复位的话返回本页后 _togglePlay 永远被它挡住。
     _loading = false;
     pending?.cancel();
-    unawaited(current?.dispose());
-    unawaited(preload?.dispose());
-    unawaited(pending?.dispose());
+    if (!identical(pending, current)) current?.cancel();
+    unawaited(_retire(current));
+    unawaited(_retire(preload));
+    if (!identical(pending, current)) unawaited(_retire(pending));
     if (mounted) {
       setState(() {});
     }
@@ -515,6 +588,10 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   void didUpdateWidget(covariant WatchFeedScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.active && !oldWidget.active) {
+      if (_appResumed) {
+        _idleTrim?.cancel();
+        _idleTrim = null;
+      }
       // 重新进入本 Tab 是明确的用户意图，定时关闭留下的静默到此为止。
       _sleepTimerStopped = false;
       final Drama? drama = _currentDrama();
@@ -536,6 +613,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       final _FeedMedia? current = _current;
       if (current?.ready == true) {
         unawaited(_pause(current));
+        _scheduleIdleTrim();
       } else {
         _current = null;
         unawaited(_retire(current));
@@ -624,7 +702,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
 
     final _FeedMedia? media = await _prepareMedia(drama, token: token);
     if (!mounted || token != _loadToken || !widget.active) {
-      if (media != null) await media.dispose();
+      if (media != null) await _retire(media);
       return;
     }
     if (media == null) {
@@ -645,7 +723,8 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
     // 在途解析登记到 _pending：_openMedia 内部要等一帧 + 250ms，这期间
     // 用户完全可能已经切到别的剧 / 切走 Tab，作废与释放由这里统一负责。
     _pending = media;
-    final bool ok = await _openMedia(media);
+    final bookmark = _bookmark?.id == drama.id ? _bookmark : null;
+    final bool ok = await _openMedia(media, resume: bookmark?.position);
     // A newer page may already have registered its own pending media while
     // this open was finishing; never clear that newer request's cancellation
     // handle from an older await continuation.
@@ -674,13 +753,14 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       return;
     }
     media.ready = true;
+    _bookmark = null;
     // 起播交给 _playCurrent：内部用 _ownsAudio 复查「还是这一页、还能出声」，
     // 过期的那一轮不会自己响起来。
-    unawaited(_playCurrent(media));
+    if (bookmark?.paused != true) unawaited(_playCurrent(media));
     if (mounted) {
       setState(() {});
     }
-    unawaited(_preloadNext());
+    if (bookmark?.paused != true) unawaited(_preloadNext());
     // 首屏往往只有一页（推荐频道第一页约八部），滑两下就到底会被当成没内容，
     // 这里在首条就绪后静默补一页；只补一次，之后交给滑到底触发。
     if (!_prefetchedExtraPage && _hasMore) {
@@ -726,7 +806,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       token: token,
     );
     if (!mounted || token != _loadToken || !widget.active) {
-      await media?.dispose();
+      await _retire(media);
       return;
     }
     if (media == null) {
@@ -828,6 +908,14 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       if (token != null && token != _loadToken) {
         return null;
       }
+      // 地址解析可和回收并行，昂贵的播放器分配则等旧路释放。覆盖
+      // 连续翻页、换批及上一部静音耗时较长的情况。
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        while (_lastRetirement != null) {
+          await _lastRetirement;
+          if (!mounted || token != _loadToken) return null;
+        }
+      }
       final StreamInfo? stream = bundle.decodablePreferred ??
           bundle.preferred ??
           (bundle.streams.isEmpty ? null : bundle.streams.first);
@@ -872,7 +960,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   bool _isAttached(_FeedMedia media) =>
       mounted && (identical(_current, media) || identical(_next, media));
 
-  Future<bool> _openMedia(_FeedMedia media) async {
+  Future<bool> _openMedia(_FeedMedia media, {Duration? resume}) async {
     try {
       // 页面已先挂上 Video/Surface，再 open；macOS 窗口在后台无 VSync 时不死等。
       if (defaultTargetPlatform == TargetPlatform.macOS) {
@@ -923,6 +1011,24 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       if (media.cancelled) {
         return false;
       }
+      if (resume != null && resume > Duration.zero) {
+        // open 返回不等于能 seek；首帧到达后仍可能尚未收到时长。
+        var total = media.player.state.duration;
+        if (total <= Duration.zero) {
+          total = await media.player.stream.duration
+              .firstWhere((d) => d > Duration.zero)
+              .timeout(const Duration(seconds: 3), onTimeout: () => Duration.zero);
+        }
+        if (media.cancelled || !_isAttached(media)) return false;
+        if (total > resume) {
+          try {
+            await media.player.seek(resume);
+          } catch (_) {
+            // 不支持定位的预览仍可从头播放。
+          }
+        }
+        if (media.cancelled || !_isAttached(media)) return false;
+      }
       media.probe?.note('player_opened', <String, Object>{
         'autoplay': identical(_current, media) && _canPlay,
         'encrypted': media.bundle.hasKey,
@@ -937,6 +1043,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   }
 
   void _onPageChanged(int index) {
+    _bookmark = null;
     // 用户翻到下一部：定时关闭留下的静默到此为止。
     _sleepTimerStopped = false;
     setState(() => _index = index);
@@ -1035,7 +1142,10 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
         await ready.player.pause();
       } else {
         await ready.player.setVolume(_muted ? 0 : 100);
-        if (_ownsAudio(ready)) await ready.player.play();
+        if (_ownsAudio(ready)) {
+          await ready.player.play();
+          if (_ownsAudio(ready) && _next == null) unawaited(_preloadNext());
+        }
       }
     }));
   }
@@ -1115,6 +1225,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
   }
 
   void _shuffle() {
+    _bookmark = null;
     // 用户主动换一批：定时关闭留下的静默到此为止。
     _sleepTimerStopped = false;
     _loadToken++;
@@ -1155,6 +1266,7 @@ class _WatchFeedScreenState extends ConsumerState<WatchFeedScreen>
       final List<Drama>? before = previous?.value?.items;
       final List<Drama>? after = next.value?.items;
       if (before != after) {
+        _bookmark = null;
         _loadToken++;
         _feedGeneration++;
         _loading = false;

@@ -153,6 +153,96 @@ void main() {
     expect(created, hasLength(3));
   });
 
+  for (final paused in [false, true]) {
+    testWidgets('长后台回收双路后恢复预览位置，保留手动暂停=$paused', (tester) async {
+      await pumpFeed(tester);
+      await settle(tester);
+      final preview = audible().single;
+      const position = Duration(seconds: 27);
+      preview.tickPosition(position);
+      if (paused) {
+        await tester.tap(find.byType(WatchFeedScreen));
+        await tester.pump();
+      }
+      final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+      addTearDown(() => lifecycle(AppLifecycleState.resumed));
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.hidden);
+      lifecycle(AppLifecycleState.paused);
+      await tester.pump(const Duration(seconds: 44));
+      expect(preview.disposed, isFalse);
+      await tester.pump(const Duration(seconds: 2));
+      expect(created.every((p) => p.disposed), isTrue);
+      expect(created, hasLength(2));
+      lifecycle(AppLifecycleState.resumed);
+      await settle(tester);
+      final restored = created[2];
+      expect(restored.state.position, position);
+      expect(restored.calls.where((c) => c.startsWith('seek:')), ['seek:$position']);
+      if (paused) {
+        expect(restored.calls, isNot(contains('play')));
+        expect(created, hasLength(3));
+        await tester.tap(find.byType(WatchFeedScreen));
+        await settle(tester);
+      }
+      expect(audible(), [restored]);
+      expect(created, hasLength(4));
+      expect(restored.calls.indexOf('seek:$position'), lessThan(restored.calls.indexOf('play')));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('隐藏标签页长驻后回收；重新进入从原位置续播', (tester) async {
+    await pumpFeed(tester);
+    await settle(tester);
+    const position = Duration(seconds: 38);
+    audible().single.tickPosition(position);
+    hostKey.currentState!.setActive(false);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 46));
+    expect(created.every((p) => p.disposed), isTrue);
+    hostKey.currentState!.setActive(true);
+    await settle(tester);
+    expect(audible().single.state.position, position);
+    expect(created, hasLength(4));
+  });
+
+  testWidgets('真正隐藏时在途解析不再建播放器，恢复后才开流', (tester) async {
+    await pumpFeed(tester);
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(created, isEmpty);
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 4));
+    expect(created, isEmpty);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    await settle(tester);
+    expect(created, hasLength(2));
+    expect(audible(), [created.first]);
+  });
+
+  testWidgets('后台压力立刻收回主备路，恢复后冷却期只有一路', (tester) async {
+    await pumpFeed(tester);
+    await settle(tester);
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    addTearDown(() => lifecycle(AppLifecycleState.resumed));
+    lifecycle(AppLifecycleState.paused);
+    tester.binding.handleMemoryPressure();
+    await tester.pump();
+    expect(created.every((p) => p.disposed), isTrue);
+    lifecycle(AppLifecycleState.resumed);
+    await settle(tester);
+    expect(audible(), [created.last]);
+    expect(created, hasLength(3));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('定时关闭返回后，点画面仍能重新开始（取消链不卡死加载态）', (
     WidgetTester tester,
   ) async {
@@ -470,6 +560,10 @@ class _FeedHost extends StatefulWidget {
 }
 
 class _FeedHostState extends State<_FeedHost> {
+  bool? _active;
+
+  void setActive(bool value) => setState(() => _active = value);
+
   @override
   void initState() {
     super.initState();
@@ -491,7 +585,7 @@ class _FeedHostState extends State<_FeedHost> {
   @override
   Widget build(BuildContext context) {
     return WatchFeedScreen(
-      active: widget.active,
+      active: _active ?? widget.active,
       environment: widget.environment,
     );
   }

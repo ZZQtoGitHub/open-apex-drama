@@ -86,7 +86,12 @@ abstract class PlaybackRepository {
 
   /// 一集的弹幕，按出现时间排序。分页在仓库层翻完；
   /// 拉取失败返回空列表（弹幕是锦上添花，不该影响播放）。
-  Future<List<DanmakuCue>> danmaku(String seriesId, String episodeId);
+  /// [isCurrent] 失效后不再请求下一页，也不把半集结果交给调用方。
+  Future<List<DanmakuCue>> danmaku(
+    String seriesId,
+    String episodeId, {
+    bool Function()? isCurrent,
+  });
 }
 
 /// 搜索结果的一页：条目 + 下一页游标。

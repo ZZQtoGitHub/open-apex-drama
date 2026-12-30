@@ -20,6 +20,20 @@ class _FakeClient implements OpenhongguoClient {
   int episodesCalls = 0;
   bool episodesFail = false;
   bool episodesEmpty = false;
+  bool cycleEpisodes = false;
+  final cueCalls = <(String, String, String?)>[];
+  late Future<DanmakuPage> Function(String?) page;
+
+  @override
+  Future<DanmakuPage> listDanmaku(
+    String seriesId,
+    String episodeId, [
+    DanmakuOptions options = const DanmakuOptions(),
+  ]) {
+    cueCalls.add((seriesId, episodeId, options.cursor));
+    return page(options.cursor);
+  }
+
   int resolveCalls = 0;
   final List<String> resolveIds = <String>[];
   final List<String> resolveChannels = <String>[];
@@ -128,6 +142,13 @@ class _FakeClient implements OpenhongguoClient {
     EpisodeOptions options = const EpisodeOptions(),
   ]) async {
     episodesCalls++;
+    if (cycleEpisodes) {
+      return PagedResult<Episode>(
+        items: [Episode(id: '$episodesCalls', number: episodesCalls)],
+        cursor: options.cursor == 'A' ? 'B' : 'A',
+        hasMore: true,
+      );
+    }
     if (episodesFail) {
       throw OpenhongguoException(ErrorCode.transport, '网络抖动');
     }
@@ -205,6 +226,76 @@ void main() {
   });
 
   int nowSeconds() => now.millisecondsSinceEpoch ~/ 1000;
+
+  group('SDK 分页生命周期', () {
+    test('同页只调一次，取消其中一路不影响另一方跨空页取全并排序', () async {
+      final r = repo();
+      final first = Completer<DanmakuPage>();
+      client.page = (cursor) async => switch (cursor) {
+        null => first.future,
+        'a' => const DanmakuPage(cursor: 'b', hasMore: true),
+        _ => const DanmakuPage(items: [Danmaku(text: ' 早 ', offsetMs: 2)]),
+      };
+      var current = true;
+      final old = r.danmaku('s', 'e', isCurrent: () => current);
+      final fresh = r.danmaku('s', 'e');
+      await Future<void>.delayed(Duration.zero);
+      expect(client.cueCalls, [('s', 'e', null)]);
+      current = false;
+      first.complete(const DanmakuPage(
+        items: [Danmaku(text: '晚', offsetMs: 8), Danmaku(text: '  ')],
+        cursor: 'a',
+        hasMore: true,
+      ));
+      expect(await old, isEmpty);
+      expect((await fresh).map((c) => c.text), ['早', '晚']);
+      expect(client.cueCalls.map((e) => e.$3), [null, 'a', 'b']);
+      expect(await r.danmaku('s', 'e', isCurrent: () => false), isEmpty);
+      expect(client.cueCalls, hasLength(3));
+    });
+
+    test('第二页返回前已失效，不取第三页也不交付第一页面', () async {
+      final r = repo();
+      var current = true;
+      client.page = (cursor) async {
+        if (cursor != null) current = false;
+        return DanmakuPage(
+          items: const [Danmaku(text: '内容')],
+          cursor: '${client.cueCalls.length}',
+          hasMore: true,
+        );
+      };
+      expect(await r.danmaku('s', 'e', isCurrent: () => current), isEmpty);
+      expect(client.cueCalls, hasLength(2));
+    });
+
+    test('并发失败不缓存，不同剧、不同集互不合并', () async {
+      final r = repo();
+      client.page = (_) async => throw StateError('test failure');
+      final failed = await Future.wait([r.danmaku('a', 'b'), r.danmaku('a', 'b')]);
+      expect(failed, everyElement(isEmpty));
+      expect(client.cueCalls, hasLength(1));
+      client.page = (_) async => const DanmakuPage(items: [Danmaku(text: '好')]);
+      final got = await Future.wait([
+        r.danmaku('a', 'b'), r.danmaku('a', 'c'), r.danmaku('d', 'b'),
+      ]);
+      expect(got.map((c) => c.single.text), ['好', '好', '好']);
+      expect(client.cueCalls, hasLength(4));
+    });
+
+    test('分集与弹幕游标 A → B → A 不重复取页', () async {
+      final r = repo();
+      client.cycleEpisodes = true;
+      client.page = (cursor) async => DanmakuPage(
+        hasMore: true,
+        cursor: cursor == 'A' ? 'B' : 'A',
+      );
+      expect(await r.episodes('series'), hasLength(3));
+      expect(client.episodesCalls, 3);
+      expect(await r.danmaku('s', 'e'), isEmpty);
+      expect(client.cueCalls.map((e) => e.$3), [null, 'A', 'B']);
+    });
+  });
 
   test('取址通道按运行时配置传给 SDK', () async {
     client.resolveSteps.add(() => _ok('a'));

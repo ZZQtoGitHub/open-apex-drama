@@ -36,6 +36,11 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
   });
 
+  test('Android 双路窗口按倍速变化且不提前超过 30 秒', () {
+    const rates = [0.5, 1.0, 1.5, 2.0, 3.0, 6.0];
+    expect(rates.map((x) => androidDecoderLead(x).inSeconds), [8, 10, 15, 20, 30, 30]);
+  });
+
   PlayerEnvironment environment() => PlayerEnvironment(
     now: clock.now,
     platformPlayerFactory: () {

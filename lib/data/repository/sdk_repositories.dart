@@ -822,6 +822,7 @@ class SdkPlaybackRepository implements PlaybackRepository {
         // listEpisodes 是分页接口（默认一页 20 条），必须按 cursor 翻页
         // 拉全，否则百集剧只显示首页 20 集。上限防御：单剧最多 50 页。
         final List<EpisodeInfo> all = <EpisodeInfo>[];
+        final seen = <String>{};
         String? cursor;
         for (int page = 0; page < 50; page++) {
           final PagedResult<Episode> result = await client.listEpisodes(
@@ -831,7 +832,7 @@ class SdkPlaybackRepository implements PlaybackRepository {
           for (final Episode episode in result.items) {
             all.add(episodeInfoFrom(episode));
           }
-          if (!result.hasMore || result.cursor.isEmpty) {
+          if (!result.hasMore || result.cursor.isEmpty || !seen.add(result.cursor)) {
             break;
           }
           cursor = result.cursor;
@@ -1001,21 +1002,38 @@ class SdkPlaybackRepository implements PlaybackRepository {
     }
   }
 
+  // 只合并同客户端同一页的在途调用，不缓存整集或错误。两个观看者独立
+  // 判断是否仍需下一页，旧页面退场不影响另一个页面继续拉取。
+  final _cuePages = <(OpenhongguoClient, String, String, String),
+      Future<DanmakuPage>>{};
+
   @override
-  Future<List<DanmakuCue>> danmaku(String seriesId, String episodeId) async {
+  Future<List<DanmakuCue>> danmaku(
+    String seriesId,
+    String episodeId, {
+    bool Function()? isCurrent,
+  }) async {
+    if (isCurrent?.call() == false) return const <DanmakuCue>[];
     try {
       return await _guard<List<DanmakuCue>>(NetOp.danmaku,
           (OpenhongguoClient client) async {
         final List<DanmakuCue> cues = <DanmakuCue>[];
+        final seen = <String>{};
         String cursor = '';
         // 服务端按播放时间分 30 秒一段下发，一集通常 2~6 页；
         // 上限 30 页防止异常情况下无限翻页。
         for (int page = 0; page < 30; page++) {
-          final DanmakuPage result = await client.listDanmaku(
-            seriesId,
-            episodeId,
-            DanmakuOptions(cursor: cursor.isEmpty ? null : cursor),
+          if (isCurrent?.call() == false) return const <DanmakuCue>[];
+          final DanmakuPage result = await _dedupe(
+            _cuePages,
+            (client, seriesId, episodeId, cursor),
+            () => client.listDanmaku(
+              seriesId,
+              episodeId,
+              DanmakuOptions(cursor: cursor.isEmpty ? null : cursor),
+            ),
           );
+          if (isCurrent?.call() == false) return const <DanmakuCue>[];
           for (final Danmaku item in result.items) {
             final String text = item.text.trim();
             if (text.isNotEmpty) {
@@ -1025,8 +1043,8 @@ class SdkPlaybackRepository implements PlaybackRepository {
           if (!result.hasMore || result.cursor.isEmpty) {
             break;
           }
-          if (result.cursor == cursor) {
-            break; // 游标没有推进，避免死循环
+          if (!seen.add(result.cursor)) {
+            break; // 也防 A → B → A，避免反复跨原生通道取相同的页。
           }
           cursor = result.cursor;
         }
@@ -1072,9 +1090,9 @@ class SdkPlaybackRepository implements PlaybackRepository {
 /// 注意不能用 `map[k] ??= run().whenComplete(() => map.remove(k))`：
 /// `remove` 会返回那个 Future 本身，whenComplete 把它当成要等待的结果，
 /// 形成自等待，Future 永远不完成。
-Future<T> _dedupe<T>(
-  Map<String, Future<T>> inFlight,
-  String key,
+Future<T> _dedupe<K, T>(
+  Map<K, Future<T>> inFlight,
+  K key,
   Future<T> Function() run,
 ) {
   final Future<T>? existing = inFlight[key];
