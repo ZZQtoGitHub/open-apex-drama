@@ -47,22 +47,24 @@ void main() {
     required Size size,
     required Widget home,
   }) async {
-    container = ProviderContainer(
-      overrides: [
-        catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
-        playbackRepositoryProvider.overrideWithValue(MockPlaybackRepository()),
-        rankRepositoryProvider.overrideWithValue(MockRankRepository()),
-      ],
-    );
-    addTearDown(container.dispose);
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
-      UncontrolledProviderScope(
-        container: container,
+      // 由组件生命周期释放容器，确保 TTL Timer 在 Flutter 检查挂起定时器前
+      // 已取消；外部容器的普通 addTearDown 会晚于该检查。
+      ProviderScope(
+        overrides: [
+          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+          playbackRepositoryProvider.overrideWithValue(MockPlaybackRepository()),
+          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+        ],
         child: MaterialApp(theme: AppTheme.light, home: home),
       ),
+    );
+    container = ProviderScope.containerOf(
+      tester.element(find.byType(MaterialApp)),
+      listen: false,
     );
   }
 
