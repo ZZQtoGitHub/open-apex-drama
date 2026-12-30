@@ -60,8 +60,20 @@ jobs:
       - name: Build Rust ARM64 core with the Android NDK
         run: |
           ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
-          if [ ! -d "$ndk" ]; then sdkmanager --install "ndk;$NDK_VERSION"; fi
+          if [ ! -f "$ndk/source.properties" ]; then
+            # The hosted image has Android command-line tools outside PATH.
+            manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$manager" ]; then
+              candidates=("$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager "$ANDROID_HOME/tools/bin/sdkmanager")
+              for candidate in "${candidates[@]}"; do
+                if [ -x "$candidate" ]; then manager="$candidate"; break; fi
+              done
+            fi
+            test -x "$manager" || { echo 'Android command-line tools unavailable'; exit 1; }
+            "$manager" --sdk_root="$ANDROID_HOME" --install "ndk;$NDK_VERSION"
+          fi
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          test -x "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libapex_core.so'
           cargo build --locked --release --manifest-path rust/Cargo.toml --target aarch64-linux-android
           install -Dm755 rust/target/aarch64-linux-android/release/libapex_core.so android/app/rust-jni/arm64-v8a/libapex_core.so
