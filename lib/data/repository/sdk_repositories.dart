@@ -853,6 +853,7 @@ class SdkPlaybackRepository implements PlaybackRepository {
   @override
   Future<PlaybackBundle> resolveForPlayback(String episodeId) {
     return _dedupe(_foreground, episodeId, () async {
+      final int epoch = _cacheEpoch[episodeId] ?? 0;
       final PlaybackBundle initial = await resolve(episodeId);
       if (!initial.allUndecodable) {
         return initial;
@@ -880,7 +881,10 @@ class SdkPlaybackRepository implements PlaybackRepository {
         },
       );
       if (recovered != null) {
-        _rememberPlayback(episodeId, recovered);
+        // 设备轮换也可能晚于 invalidate 返回，不能覆盖新一轮已缓存的地址。
+        if (epoch == (_cacheEpoch[episodeId] ?? 0)) {
+          _rememberPlayback(episodeId, recovered);
+        }
         _logResolve('fresh device recovered episode=$episodeId');
         return recovered;
       }
