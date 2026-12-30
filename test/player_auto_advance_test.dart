@@ -219,6 +219,45 @@ void main() {
     await settle(tester);
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+  testWidgets('iOS 竖屏连播动画中的点按不能取消下一集', (tester) async {
+    await pumpPlayer(tester, size: const Size(390, 844));
+    final player = created.single;
+    player.emitEpisodeEnd();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tapAt(const Offset(160, 300));
+    await settle(tester);
+    expect(player.calls.where((c) => c.startsWith('open:')), hasLength(2));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('竖屏上滑提交中收到片尾事件只开下一集一次', (tester) async {
+    await pumpPlayer(tester, size: const Size(390, 844));
+    final player = created.single;
+    await tester.dragFrom(const Offset(170, 620), const Offset(0, -365));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    player.emitEpisodeEnd();
+    await settle(tester);
+    expect(player.calls.where((c) => c.startsWith('open:')), hasLength(2));
+  }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('横拖跨过连播，松手不把旧集目标提交给新集', (tester) async {
+    await pumpPlayer(tester, size: const Size(390, 844));
+    final player = created.single;
+    final drag = await tester.startGesture(const Offset(100, 300));
+    await drag.moveBy(const Offset(45, 0));
+    await tester.pump();
+    await drag.moveBy(const Offset(110, 0));
+    await tester.pump();
+    player.emitEpisodeEnd();
+    await settle(tester);
+    expect(player.calls.where((c) => c.startsWith('open:')), hasLength(2));
+    await drag.moveBy(const Offset(35, 0));
+    await drag.up();
+    await tester.pump();
+    expect(player.calls.where((c) => c.startsWith('seek:')), isEmpty);
+  }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
   testWidgets('小窗播放时鼠标离开即收起、进入即显示，按住和暂停仍常显', (tester) async {
     const channel = MethodChannel('apexduanju/mini_player');
     final messenger = tester.binding.defaultBinaryMessenger;
