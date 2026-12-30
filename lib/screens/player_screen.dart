@@ -578,6 +578,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   double _swipeDy = 0;
   int _swipeDirection = 0;
   int _swipeToken = 0;
+  bool _episodeDragging = false;
   late final AnimationController _swipeController;
   Animation<double>? _swipeAnimation;
 
@@ -1911,6 +1912,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _lastFrame = null;
     _preloadFailedEpisode = null;
     final int token = ++_bootToken;
+    _resetStreamGestures();
     final EpisodeHeadCache? warmedHead = androidAutoAdvance ? _nextHead : null;
     if (warmedHead != null) _nextHead = null;
     _cancelNextHead();
@@ -2729,15 +2731,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     final isAndroid = defaultTargetPlatform == TargetPlatform.android;
     if (isAndroid || !_isMobilePlatform || _isWideLayout) {
-      if (isAndroid && (_swipeDirection != 0 || _swipeController.isAnimating)) {
-        ++_swipeToken;
-        _swipeController.stop();
-        _swipeDy = 0;
-        _swipeDirection = 0;
-      }
       _playNext(androidAutoAdvance: isAndroid);
       return true;
     }
+    _resetStreamGestures();
     _autoAdvancing = true;
     setState(() => _swipeDirection = 1);
     unawaited(
@@ -3921,12 +3918,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  /// 新流不能接收旧流尚未松手的拖动，或旧动画完成后的相对切集命令。
+  /// 普通开流和预载接管都在下一次重建前同步调用。
+  void _resetStreamGestures() {
+    _scrubbing = false;
+    _episodeDragging = false;
+    ++_swipeToken;
+    _swipeController.stop();
+    _swipeAnimation = null;
+    _swipeDy = 0;
+    _swipeDirection = 0;
+  }
+
   void _onSwipeTick() {
     final Animation<double>? animation = _swipeAnimation;
     if (animation == null || !mounted) {
       return;
     }
-    setState(() => _swipeDy = animation.value);
+    final double value = animation.value;
+    if (value != _swipeDy) setState(() => _swipeDy = value);
   }
 
   Future<void> _animateSwipe(
@@ -3935,15 +3945,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }) {
     final Completer<void> done = Completer<void>();
     _swipeController.stop();
-    _swipeAnimation = Tween<double>(begin: _swipeDy, end: target).animate(
-      CurvedAnimation(parent: _swipeController, curve: Curves.easeOutCubic),
-    );
+    final animation = Tween<double>(begin: _swipeDy, end: target)
+        .chain(CurveTween(curve: Curves.easeOutCubic))
+        .animate(_swipeController);
+    _swipeAnimation = animation;
     _swipeController.duration = duration;
     // stop() 会取消 ticker；用 whenCompleteOrCancel 保证 Future 一定落地，
     // 否则快速二次滑动会让上一次 _commitSwipe 永久挂起。
     final TickerFuture ticker = _swipeController.forward(from: 0);
     ticker.whenCompleteOrCancel(() {
-      _swipeAnimation = null;
+      if (identical(_swipeAnimation, animation)) _swipeAnimation = null;
       if (!done.isCompleted) {
         done.complete();
       }
@@ -3963,13 +3974,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           LandscapeVerticalGesture.brightnessVolume;
 
   void _onVerticalDragStart(DragStartDetails details) {
-    if (!_isMobilePlatform) {
+    if (!_isMobilePlatform || _autoAdvancing) {
       return;
     }
     // 作废上一次未完成的提交/回弹，避免旧动画在松手后继续改集号。
     _swipeToken++;
     _swipeController.stop();
     if (!_landscapeAdjustActive) {
+      _episodeDragging = true;
       _adjustDragging = false;
       return;
     }
@@ -4068,6 +4080,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       return;
     }
+    if (!_episodeDragging) return;
     final double height = MediaQuery.sizeOf(context).height;
     final double next = (_swipeDy + details.delta.dy).clamp(-height, height);
     if (next == _swipeDy) {
@@ -4084,12 +4097,29 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _onVerticalDragCancel() {
-    _swipeToken++;
-    unawaited(_animateSwipe(0));
     if (_adjustDragging) {
       _adjustDragging = false;
       _scheduleAdjustHide();
     }
+    // 点按或横拖胜出也会取消竖拖识别器，不能打断正在提交的切集。
+    if (!_episodeDragging) return;
+    _episodeDragging = false;
+    _reboundSwipe();
+  }
+
+  void _reboundSwipe() {
+    final int token = ++_swipeToken;
+    if (_swipeDy == 0) {
+      if (_swipeDirection != 0) setState(() => _swipeDirection = 0);
+      return;
+    }
+    unawaited(
+      _animateSwipe(0, duration: const Duration(milliseconds: 220)).then((_) {
+        if (mounted && token == _swipeToken) {
+          setState(() => _swipeDirection = 0);
+        }
+      }),
+    );
   }
 
   /// 松手 / 取消后让 HUD 再停留一小段再收起。
@@ -4111,6 +4141,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _scheduleAdjustHide();
       return;
     }
+    if (!_episodeDragging) return;
+    _episodeDragging = false;
     final double height = MediaQuery.sizeOf(context).height;
     final int direction = swipeCommitDirection(
       dy: _swipeDy,
@@ -4118,14 +4150,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       height: height,
     );
     if (direction == 0) {
-      final int token = ++_swipeToken;
-      unawaited(
-        _animateSwipe(0, duration: const Duration(milliseconds: 220)).then((_) {
-          if (mounted && token == _swipeToken) {
-            setState(() => _swipeDirection = 0);
-          }
-        }),
-      );
+      _reboundSwipe();
       return;
     }
     unawaited(_commitSwipe(direction));
@@ -4593,6 +4618,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     final EpisodeInfo? info = _episodeByNumber(nextEpisode);
+    _resetStreamGestures();
     _autoAdvanceTimeout?.cancel();
     _autoAdvanceTimeout = null;
     _persistProgress(force: true);
@@ -4906,6 +4932,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 左右滑调进度：整屏宽的位移 = 整集时长的比例换算，松手提交。
   void _startScrub() {
+    if (_loading || _autoAdvanceTransition || _cast != null) return;
     final Player? player = _player;
     if (player == null || player.state.duration == Duration.zero) {
       return;
@@ -4917,6 +4944,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _updateScrub(double dx, double width) {
+    if (!_scrubbing) return;
     final Player? player = _player;
     if (player == null || width <= 0) {
       return;
