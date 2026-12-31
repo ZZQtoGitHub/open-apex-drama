@@ -50,6 +50,22 @@ def compare_payloads(standard, compact):
         return len(entries) - 1
 
 
+def single_signer(output):
+    """Read one verified APK certificate, not the public key or source stamp."""
+    # Build Tools 37 labels the same certificate "V2 Signer:" instead of
+    # "Signer #1". Require the independent verbose count and one digest.
+    counts = [line for line in output.splitlines() if line.startswith('Number of signers:')]
+    certs = [line for line in output.splitlines() if 'certificate SHA-256 digest:' in line]
+    if counts != ['Number of signers: 1'] or len(certs) != 1:
+        raise ValueError('Expected exactly one APK signer and certificate')
+    match = re.fullmatch(
+        r'(?:Signer #1|V2 Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})',
+        certs[0])
+    if not match:
+        raise ValueError('Unrecognized APK signing certificate format')
+    return match[1].lower()
+
+
 def verify(apk, sdk, *, rust=False, compact=False):
     app_id = 'com.apex.apexduanju.rust' if rust else 'com.apex.apexduanju.perf'
     label = 'ApexDrama Rust' if rust else 'ApexDrama 性能版'
@@ -102,7 +118,7 @@ def verify(apk, sdk, *, rust=False, compact=False):
     if 'application-debuggable' in badging:
         raise ValueError('Expected release-mode APK, not a debuggable build')
     signed = subprocess.check_output([str(aapt.parent / 'apksigner'), 'verify',
-                                      '--print-certs', str(apk)], text=True)
+                                      '--verbose', '--print-certs', str(apk)], text=True)
     if rust:
         subprocess.run([str(aapt.parent / 'zipalign'), '-c', '-P', '16', '4', str(apk)],
                        check=True, capture_output=True)
@@ -116,14 +132,10 @@ def verify(apk, sdk, *, rust=False, compact=False):
             if not value or bool(int(value[1], 16)) != compact:
                 raise ValueError('Incorrect extractNativeLibs flag')
         extra['native_packaging'] = 'extract' if compact else 'direct'
-    signers = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)$',
-                         signed, re.MULTILINE)
-    if len(signers) != 1:
-        raise ValueError('Expected exactly one APK signer')
     return {'application_id': package[1], 'version_code': int(package[2]),
             'version_name': package[3], 'label': label, **extra,
             'abis': abis, 'signature_verified': True, 'signing': 'temporary test key',
-            'build_mode': 'release', 'upstream_auto_update': 'disabled'}, signers[0]
+            'build_mode': 'release', 'upstream_auto_update': 'disabled'}, single_signer(signed)
 
 
 def main():

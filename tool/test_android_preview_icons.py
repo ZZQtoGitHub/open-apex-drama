@@ -3,7 +3,27 @@ import json
 import unittest
 import zipfile
 
-from verify_android_perf_apk import compare_payloads, verify_preview_icons
+from verify_android_perf_apk import compare_payloads, single_signer, verify_preview_icons
+
+
+class SignerTest(unittest.TestCase):
+    count = 'Number of signers: 1\n'
+    cert = 'V2 Signer: certificate SHA-256 digest: ' + 'ab' * 32 + '\n'
+
+    def test_build_tools_31_and_37(self):
+        key = 'V2 Signer: public key SHA-256 digest: ' + '12' * 32 + '\n'
+        old = self.cert.replace('V2 Signer:', 'Signer #1').replace('ab', 'AB')
+        self.assertEqual(single_signer(self.count + old), 'ab' * 32)
+        self.assertEqual(single_signer(self.count + self.cert + key), 'ab' * 32)
+
+    def test_requires_one_unambiguous_certificate(self):
+        for output in (self.count, self.cert, self.count + self.count + self.cert,
+                       'Number of signers: 2\n' + self.cert, self.count + self.cert * 2,
+                       self.count + self.cert[:-2], self.count + self.cert.replace('ab', 'zz'),
+                       self.count + self.cert.replace('V2 Signer:', 'Source Stamp Signer'),
+                       self.count + self.cert.replace('certificate', 'public key')):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                single_signer(output)
 
 
 class PreviewPairTest(unittest.TestCase):
