@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -130,6 +131,22 @@ class WatchSnapshot {
     };
   }
 
+  /// 与 [toJson] 的字段一一对应；不改变界面订阅使用的对象相等语义。
+  bool sameContentAs(WatchSnapshot other) =>
+      identical(this, other) ||
+      (seriesId == other.seriesId &&
+          lastWatchAt == other.lastWatchAt &&
+          lastEpisodeNumber == other.lastEpisodeNumber &&
+          progressSeconds == other.progressSeconds &&
+          durationSeconds == other.durationSeconds &&
+          lastEpisodeTitle == other.lastEpisodeTitle &&
+          title == other.title &&
+          category == other.category &&
+          kind == other.kind &&
+          episodes == other.episodes &&
+          coverUrl == other.coverUrl &&
+          coverColorsSeed == other.coverColorsSeed);
+
   /// 字段级防御解析：坏数据（类型不符 / 缺字段）回落默认值，不让脏
   /// JSON 打崩整个列表。
   factory WatchSnapshot.fromJson(Map<String, Object?> json) {
@@ -212,6 +229,33 @@ WatchSnapshot mergeWatchSnapshot(WatchSnapshot incoming, WatchSnapshot existing)
   );
 }
 
+// 进度通常只改变第一条。快照只捕获不可变表头和独立的尾部副本，
+// 不引用可变的 _history，也不串联历次快照。按索引取值不必遍历尾部。
+Iterable<WatchSnapshot> _prepend(WatchSnapshot head, List<WatchSnapshot> tail) =>
+    Iterable<WatchSnapshot>.generate(
+      tail.length + 1,
+      (i) => i == 0 ? head : tail[i - 1],
+    );
+
+class _HistoryTail {
+  _HistoryTail(this.entries);
+
+  final List<WatchSnapshot> entries;
+  late final List<WatchSnapshot> continuing = List.unmodifiable(
+    entries.where((entry) => entry.isInProgress),
+  );
+}
+
+class _HistoryView extends UnmodifiableListView<WatchSnapshot> {
+  _HistoryView(this._head, this._tail) : super(_prepend(_head, _tail.entries));
+
+  final WatchSnapshot _head;
+  final _HistoryTail _tail;
+  late final List<WatchSnapshot> continuing = _head.isInProgress
+      ? UnmodifiableListView(_prepend(_head, _tail.continuing))
+      : _tail.continuing;
+}
+
 /// 观看数据本地存储：历史 + 收藏，SharedPreferences JSON 持久化。
 ///
 /// - 历史按 seriesId 去重（重复观看顶到最新）、[lastWatchAt] 倒序、
@@ -259,6 +303,8 @@ class WatchStore {
   // 初始数据（包括旧版或测试播种）未必有序，首次写入仍要完整排序。
   bool _historySorted = false;
   String? _encodedHistoryTail;
+  _HistoryTail? _historyTail;
+  _HistoryView? _historyView;
   List<WatchSnapshot> _favorites;
   final Map<String, int> _deletedHistory;
   final Map<String, int> _deletedFavorites;
@@ -301,7 +347,13 @@ class WatchStore {
   }
 
   /// 历史（时间倒序的只读副本）。
-  List<WatchSnapshot> history() => List<WatchSnapshot>.unmodifiable(_history);
+  List<WatchSnapshot> history() {
+    if (_history.isEmpty) return const <WatchSnapshot>[];
+    return _historyView ??= _HistoryView(
+      _history.first,
+      _historyTail ??= _HistoryTail(_history.sublist(1)),
+    );
+  }
 
   /// 收藏（时间倒序的只读副本）。
   List<WatchSnapshot> favorites() =>
@@ -318,13 +370,13 @@ class WatchStore {
       _favorites.any((WatchSnapshot e) => e.seriesId == seriesId);
 
   /// 继续观看：历史里有进度且未播完的条目，保持时间倒序。
-  List<WatchSnapshot> continueWatching() {
-    return List<WatchSnapshot>.unmodifiable(
-      <WatchSnapshot>[
-        for (final WatchSnapshot entry in _history)
-          if (entry.isInProgress) entry,
-      ],
-    );
+  List<WatchSnapshot> continueWatching() => continuingFrom(history());
+
+  /// 从已发布的那一版历史派生，不能重新读取可能已被异步写入修改的库。
+  static List<WatchSnapshot> continuingFrom(List<WatchSnapshot> history) {
+    if (history is _HistoryView) return history.continuing;
+    if (history.isEmpty) return const <WatchSnapshot>[];
+    return List.unmodifiable(history.where((entry) => entry.isInProgress));
   }
 
   /// 写入 / 更新播放进度：去重、时间倒序、裁剪到上限后落盘。
@@ -354,7 +406,7 @@ class WatchStore {
     final bool revived = _deletedHistory.remove(entry.seriesId) != null;
     await _saveHistory(headOnly: headOnly);
     if (revived) {
-      await _saveTombstones();
+      await _saveTombstones(favorites: false);
     }
     _notify();
   }
@@ -367,7 +419,7 @@ class WatchStore {
     }
     _deletedHistory[seriesId] = _now();
     await _saveHistory();
-    await _saveTombstones();
+    await _saveTombstones(favorites: false);
     _notify();
   }
 
@@ -381,7 +433,7 @@ class WatchStore {
     }
     _history.clear();
     await _saveHistory();
-    await _saveTombstones();
+    await _saveTombstones(favorites: false);
     _notify();
   }
 
@@ -416,7 +468,7 @@ class WatchStore {
     }
     await _saveFavorites();
     if (tombstoneChanged) {
-      await _saveTombstones();
+      await _saveTombstones(history: false);
     }
     _notify();
   }
@@ -429,36 +481,48 @@ class WatchStore {
     }
     _deletedFavorites[seriesId] = _now();
     await _saveFavorites();
-    await _saveTombstones();
+    await _saveTombstones(history: false);
     _notify();
   }
 
-  /// 应用云端合并结果（WebDAV 同步）：整个列表以合并后的文档为准，
-  /// 一次落盘。刻意不触发 [changes]：数据刚由同步写入，不应再唤起一轮
-  /// 自动同步；界面刷新由同步控制器 invalidate provider 完成。
+  /// 应用云端合并结果。null 表示该集合没有变化，空集合则表示清空。
+  /// 先同步更新内存再等待持久化，不触发 [changes] 引发同步回环。
   Future<void> applySyncedData({
-    required List<WatchSnapshot> history,
-    required List<WatchSnapshot> favorites,
-    required Map<String, int> deletedHistory,
-    required Map<String, int> deletedFavorites,
+    required List<WatchSnapshot>? history,
+    required List<WatchSnapshot>? favorites,
+    required Map<String, int>? deletedHistory,
+    required Map<String, int>? deletedFavorites,
   }) async {
-    _history = List<WatchSnapshot>.of(history);
-    _favorites = List<WatchSnapshot>.of(favorites);
-    _sortByTime(_history);
-    _historySorted = true;
-    _sortByTime(_favorites);
-    if (_history.length > historyLimit) {
-      _history.removeRange(historyLimit, _history.length);
+    if (history != null) {
+      _history = List<WatchSnapshot>.of(history);
+      _sortByTime(_history);
+      _historySorted = true;
+      if (_history.length > historyLimit) {
+        _history.removeRange(historyLimit, _history.length);
+      }
     }
-    _deletedHistory
-      ..clear()
-      ..addAll(deletedHistory);
-    _deletedFavorites
-      ..clear()
-      ..addAll(deletedFavorites);
-    await _saveHistory();
-    await _saveFavorites();
-    await _saveTombstones();
+    if (favorites != null) {
+      _favorites = List<WatchSnapshot>.of(favorites);
+      _sortByTime(_favorites);
+    }
+    if (deletedHistory != null) {
+      _deletedHistory
+        ..clear()
+        ..addAll(deletedHistory);
+    }
+    if (deletedFavorites != null) {
+      _deletedFavorites
+        ..clear()
+        ..addAll(deletedFavorites);
+    }
+    if (history != null) await _saveHistory();
+    if (favorites != null) await _saveFavorites();
+    if (deletedHistory != null || deletedFavorites != null) {
+      await _saveTombstones(
+        history: deletedHistory != null,
+        favorites: deletedFavorites != null,
+      );
+    }
   }
 
   static int _now() => DateTime.now().millisecondsSinceEpoch;
@@ -473,7 +537,11 @@ class WatchStore {
 
   Future<void> _saveHistory({bool headOnly = false}) async {
     // 非表头更新、删除、清空与同步替换统一使尾部失效，在任何 await 之前完成。
-    if (!headOnly) _encodedHistoryTail = null;
+    _historyView = null;
+    if (!headOnly) {
+      _historyTail = null;
+      _encodedHistoryTail = null;
+    }
     final SharedPreferences? prefs = _prefs;
     if (prefs == null) {
       return;
@@ -484,8 +552,9 @@ class WatchStore {
     }
     // 仅缓存一段最多 99 条的 JSON，去掉尾部数组左括号、保留右括号。
     // 所有字段仍由 jsonEncode 转义，写入及等待的仍是完整 v1 数组。
+    final tailEntries = _historyTail ??= _HistoryTail(_history.sublist(1));
     final String tail = _encodedHistoryTail ??=
-        encodeEntries(_history.sublist(1)).substring(1);
+        encodeEntries(tailEntries.entries).substring(1);
     final String first = jsonEncode(_history.first.toJson());
     await prefs.setString(historyKey, '[$first,$tail');
   }
@@ -498,46 +567,39 @@ class WatchStore {
     await prefs.setString(favoritesKey, encodeEntries(_favorites));
   }
 
-  Future<void> _saveTombstones() async {
+  Future<void> _saveTombstones({bool history = true, bool favorites = true}) async {
+    // 清理只会移除条目；若另一类恰有过期或复活的记录，也要持久化清理结果。
+    final oldHistoryCount = _deletedHistory.length;
+    final oldFavoriteCount = _deletedFavorites.length;
     _pruneTombstones();
     final SharedPreferences? prefs = _prefs;
     if (prefs == null) {
       return;
     }
-    await prefs.setString(
-      deletedHistoryKey,
-      jsonEncode(_deletedHistory),
-    );
-    await prefs.setString(
-      deletedFavoritesKey,
-      jsonEncode(_deletedFavorites),
-    );
+    if (history || _deletedHistory.length != oldHistoryCount) {
+      await prefs.setString(deletedHistoryKey, jsonEncode(_deletedHistory));
+    }
+    if (favorites || _deletedFavorites.length != oldFavoriteCount) {
+      await prefs.setString(deletedFavoritesKey, jsonEncode(_deletedFavorites));
+    }
   }
 
-  /// 丢弃过期墓碑；已复活（记录比删除更新）或条目本就不存在时也一并清掉。
+  /// 只丢弃已过期或记录已复活的墓碑；本机已不存在的条目仍需传播删除。
   void _pruneTombstones() {
     final int cutoff =
         DateTime.now().subtract(tombstoneRetention).millisecondsSinceEpoch;
-    final Map<String, WatchSnapshot> historyById = <String, WatchSnapshot>{
-      for (final WatchSnapshot entry in _history) entry.seriesId: entry,
-    };
-    final Map<String, WatchSnapshot> favoritesById = <String, WatchSnapshot>{
-      for (final WatchSnapshot entry in _favorites) entry.seriesId: entry,
-    };
-    _deletedHistory.removeWhere((String id, int deletedAt) {
-      if (deletedAt < cutoff) {
-        return true;
-      }
-      final WatchSnapshot? record = historyById[id];
-      return record != null && record.lastWatchAt >= deletedAt;
-    });
-    _deletedFavorites.removeWhere((String id, int deletedAt) {
-      if (deletedAt < cutoff) {
-        return true;
-      }
-      final WatchSnapshot? record = favoritesById[id];
-      return record != null && record.lastWatchAt >= deletedAt;
-    });
+    void prune(Map<String, int> deleted, List<WatchSnapshot> records) {
+      if (deleted.isEmpty) return;
+      final byId = {for (final entry in records) entry.seriesId: entry};
+      deleted.removeWhere((id, deletedAt) {
+        final record = byId[id];
+        return deletedAt < cutoff ||
+            (record != null && record.lastWatchAt >= deletedAt);
+      });
+    }
+
+    prune(_deletedHistory, _history);
+    prune(_deletedFavorites, _favorites);
   }
 
   void _notify() {

@@ -183,10 +183,10 @@ class WebDavSyncController extends AsyncNotifier<WebDavSyncState> {
         lastSyncAt: DateTime.now(),
         lastSyncOk: true,
       );
-      await _settings!.save();
-      // 云端数据可能改写了本机列表，刷新两个 provider。
-      ref.invalidate(historyProvider);
-      ref.invalidate(favoritesProvider);
+      await _settings!.save(statusOnly: true);
+      // 纯上传、无变化或只清理墓碑时，不重建两个列表。
+      if (result.historyChanged) ref.invalidate(historyProvider);
+      if (result.favoritesChanged) ref.invalidate(favoritesProvider);
       final String message = _resultMessage(result);
       _emit(
         settings: _settings,
@@ -242,7 +242,7 @@ class WebDavSyncController extends AsyncNotifier<WebDavSyncState> {
     }
     _lastFailureAt = DateTime.now();
     _settings = (_settings ?? settings).copyWith(lastSyncOk: false);
-    unawaited(_settings!.save());
+    unawaited(_settings!.save(statusOnly: true));
     _emit(
       settings: _settings,
       phase: SyncPhase.idle,

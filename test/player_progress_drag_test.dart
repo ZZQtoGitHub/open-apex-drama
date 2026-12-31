@@ -1,3 +1,4 @@
+import 'package:apexduanju/data/local/watch_store.dart';
 import 'package:apexduanju/data/mock_data.dart';
 import 'package:apexduanju/data/repository/mock_repositories.dart';
 import 'package:apexduanju/player/player_environment.dart';
@@ -77,6 +78,26 @@ void main() {
       .toList();
 
   Finder progressBar() => find.byKey(const Key('player-progress-bar'));
+
+  testWidgets('暂停和离开播放页强制保存节流窗口内的最新秒数', (tester) async {
+    await pumpPlayer(tester);
+    final player = created.single;
+    player.tickPosition(const Duration(seconds: 10));
+    await tester.pumpAndSettle();
+    player.tickPosition(const Duration(seconds: 13));
+    await player.pause();
+    await tester.pumpAndSettle();
+    expect((await WatchStore.load()).history().first.progressSeconds, 13);
+    await player.play();
+    player.tickPosition(const Duration(seconds: 17));
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    final stored = (await WatchStore.load()).history().single;
+    expect(stored.seriesId, mockHero.id);
+    expect(stored.progressSeconds, 17);
+    expect(stored.durationSeconds, 120);
+  });
 
   void expectThumb(WidgetTester tester, double fraction) {
     final canvas = find.descendant(

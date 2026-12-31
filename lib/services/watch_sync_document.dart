@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show mapEquals;
+
 import '../app_state/sync_settings.dart';
 import '../data/local/watch_store.dart';
 
@@ -114,7 +116,47 @@ class SyncDocument {
     );
   }
 
-  /// 内容签名：忽略 updatedAt / 排版差异，用于判断云端是否需要重写。
+  /// 与 [contentSignature] 的相等性一致：忽略列表顺序、文档及设置时间戳，
+  /// 但每条记录的观看时间和每条删除时间都参与比较。无需生成两份大 JSON。
+  bool sameContentAs(SyncDocument other) =>
+      settings?.nickname == other.settings?.nickname &&
+      // JSON 区分 -0.0 与 0.0；这里沿用原来对倍速的比较方式。
+      settings?.playbackRate.toString() == other.settings?.playbackRate.toString() &&
+      mapEquals(deletedHistory, other.deletedHistory) &&
+      mapEquals(deletedFavorites, other.deletedFavorites) &&
+      sameHistoryAs(other) &&
+      sameFavoritesAs(other);
+
+  bool sameHistoryAs(SyncDocument other) => _sameEntries(history, other.history);
+
+  bool sameFavoritesAs(SyncDocument other) =>
+      _sameEntries(favorites, other.favorites);
+
+  static bool _sameEntries(List<WatchSnapshot> a, List<WatchSnapshot> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    // 合并后与本地通常同序且复用对象，此时不建索引。
+    if (_sameOrder(a, b)) return true;
+    final byId = {for (final entry in a) entry.seriesId: entry};
+    if (byId.length != a.length) {
+      // 旧文档如有重复 ID，沿用原来的排序规则；不可用 Map 吞掉重复项。
+      return _sameOrder(_sortedById(a), _sortedById(b));
+    }
+    for (final entry in b) {
+      final candidate = byId.remove(entry.seriesId);
+      if (candidate == null || !candidate.sameContentAs(entry)) return false;
+    }
+    return true;
+  }
+
+  static bool _sameOrder(List<WatchSnapshot> a, List<WatchSnapshot> b) {
+    for (int i = 0; i < a.length; i++) {
+      if (!a[i].sameContentAs(b[i])) return false;
+    }
+    return true;
+  }
+
+  /// 保留 v1 内容签名供兼容性校验，不用于同步热路径。
   String contentSignature() {
     return jsonEncode(<String, Object?>{
       'history': <Object>[
@@ -253,7 +295,7 @@ List<WatchSnapshot> _mergeEntries(
   // 同一条记录必须走 [mergeWatchSnapshot] 而不是整条取新——起播占位写入的
   // progress=0 会被「新者胜」直接赢过来，把另一台设备上看到一半的进度冲成 0。
   // 本地写入与云端合并共用同一条规则，否则修好一边会被另一边覆盖回去。
-  for (final WatchSnapshot entry in <WatchSnapshot>[...remote, ...local]) {
+  for (final WatchSnapshot entry in remote.followedBy(local)) {
     final WatchSnapshot? existing = byId[entry.seriesId];
     byId[entry.seriesId] = existing == null
         ? entry

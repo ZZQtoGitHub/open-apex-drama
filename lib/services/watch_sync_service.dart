@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show mapEquals;
+
 import '../app_state/sync_settings.dart';
 import '../data/local/watch_store.dart';
 import 'watch_sync_document.dart';
@@ -13,6 +15,8 @@ class WatchSyncResult {
     required this.favoriteCount,
     required this.uploaded,
     required this.pulledRecords,
+    this.historyChanged = false,
+    this.favoritesChanged = false,
   });
 
   final int historyCount;
@@ -23,6 +27,10 @@ class WatchSyncResult {
 
   /// 本次从云端合并进本机的条目数（含历史 + 收藏）。
   final int pulledRecords;
+
+  /// 本次合并实际改写的本地列表（含已有条目的进度或元数据变化）。
+  final bool historyChanged;
+  final bool favoritesChanged;
 }
 
 /// 同步时发现云端文件无法解析：中止而不是覆盖，避免把用户的云端数据
@@ -112,32 +120,35 @@ class WatchSyncService {
     // 设置（倍速/昵称）整块新者胜：合并结果与本地不同才落盘，
     // 避免每次同步都重写一份时间戳。
     final SyncableSettings? mergedSettings = merged.settings;
-    if (mergedSettings != null &&
-        mergedSettings.updatedAt != local.settings?.updatedAt) {
+    final settingsChanged = mergedSettings != null &&
+        mergedSettings.updatedAt != local.settings?.updatedAt;
+    if (settingsChanged) {
       await applySyncedSettings(mergedSettings);
     }
 
-    final bool uploaded =
-        remoteRaw == null ||
-        merged.contentSignature() != remote.contentSignature();
+    final bool uploaded = remoteRaw == null || !merged.sameContentAs(remote);
     if (uploaded) {
       await _client.upload(merged.toJsonString(), basedOn: remoteFile);
     }
 
-    // 上传要等网络：这期间播放进度、收藏和墓碑都可能又写入本机。
-    // 以此刻的本地状态与同一份云端内容重新合并后再落盘，不把新写入覆盖回旧值。
-    final SyncDocument latest = SyncDocument.fromStore(
-      store,
-      settings: await readSyncableSettings(),
-    );
-    final SyncDocument applied = mergeSyncDocuments(latest, remote);
-    // 合并结果与本地一致时跳过写盘，避免无意义的变更通知。
-    if (applied.contentSignature() != latest.contentSignature()) {
+    // 没有跨过 await 时本地快照仍然有效。等待上传或应用设置后则必须
+    // 重新读取并合并，以免覆盖其间的新进度、收藏或删除。
+    SyncDocument latest = local;
+    SyncDocument applied = merged;
+    if (uploaded || settingsChanged) {
+      latest = SyncDocument.fromStore(store, settings: await readSyncableSettings());
+      applied = mergeSyncDocuments(latest, remote);
+    }
+    final historyChanged = !applied.sameHistoryAs(latest);
+    final favoritesChanged = !applied.sameFavoritesAs(latest);
+    final historyDeleted = !mapEquals(applied.deletedHistory, latest.deletedHistory);
+    final favoritesDeleted = !mapEquals(applied.deletedFavorites, latest.deletedFavorites);
+    if (historyChanged || favoritesChanged || historyDeleted || favoritesDeleted) {
       await store.applySyncedData(
-        history: applied.history,
-        favorites: applied.favorites,
-        deletedHistory: applied.deletedHistory,
-        deletedFavorites: applied.deletedFavorites,
+        history: historyChanged ? applied.history : null,
+        favorites: favoritesChanged ? applied.favorites : null,
+        deletedHistory: historyDeleted ? applied.deletedHistory : null,
+        deletedFavorites: favoritesDeleted ? applied.deletedFavorites : null,
       );
     }
 
@@ -145,7 +156,11 @@ class WatchSyncService {
       historyCount: applied.history.length,
       favoriteCount: applied.favorites.length,
       uploaded: uploaded,
-      pulledRecords: _countNew(latest, applied),
+      pulledRecords:
+          (historyChanged ? _countNew(latest.history, applied.history) : 0) +
+          (favoritesChanged ? _countNew(latest.favorites, applied.favorites) : 0),
+      historyChanged: historyChanged,
+      favoritesChanged: favoritesChanged,
     );
   }
 
@@ -167,9 +182,7 @@ class WatchSyncService {
     bool remoteDiffers = true;
     if (remoteRaw != null && remoteRaw.trim().isNotEmpty) {
       try {
-        remoteDiffers =
-            SyncDocument.fromJsonString(remoteRaw).contentSignature() !=
-            document.contentSignature();
+        remoteDiffers = !SyncDocument.fromJsonString(remoteRaw).sameContentAs(document);
       } on FormatException {
         remoteDiffers = true;
       }
@@ -189,22 +202,9 @@ class WatchSyncService {
   Future<void> testConnection() => _client.testConnection();
 
   /// 合并后比本地多出来的条目数（仅用于提示「拉取了 N 条」）。
-  static int _countNew(SyncDocument local, SyncDocument merged) {
-    final Set<String> localIds = <String>{
-      for (final WatchSnapshot entry in local.history) 'h:${entry.seriesId}',
-      for (final WatchSnapshot entry in local.favorites) 'f:${entry.seriesId}',
-    };
-    int count = 0;
-    for (final WatchSnapshot entry in merged.history) {
-      if (!localIds.contains('h:${entry.seriesId}')) {
-        count++;
-      }
-    }
-    for (final WatchSnapshot entry in merged.favorites) {
-      if (!localIds.contains('f:${entry.seriesId}')) {
-        count++;
-      }
-    }
-    return count;
+  static int _countNew(List<WatchSnapshot> local, List<WatchSnapshot> merged) {
+    if (merged.isEmpty || local.isEmpty) return merged.length;
+    final localIds = {for (final entry in local) entry.seriesId};
+    return merged.where((entry) => !localIds.contains(entry.seriesId)).length;
   }
 }

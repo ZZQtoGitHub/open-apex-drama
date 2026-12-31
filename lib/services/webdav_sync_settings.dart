@@ -151,15 +151,18 @@ class WebDavSyncSettings {
     }
   }
 
-  Future<void> save() async {
+  /// 同步成功或失败只更新结果，不重写未变更的连接配置和触发策略。
+  Future<void> save({bool statusOnly = false}) async {
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.setString(serverKey, config.serverUrl);
-      await prefs.setString(usernameKey, config.username);
-      await prefs.setString(passwordKey, config.password);
-      await prefs.setString(remoteDirKey, config.remoteDir);
-      await prefs.setString(modeKey, mode.storageValue);
-      await prefs.setString(strategyKey, strategy.storageValue);
+      if (!statusOnly) {
+        await prefs.setString(serverKey, config.serverUrl);
+        await prefs.setString(usernameKey, config.username);
+        await prefs.setString(passwordKey, config.password);
+        await prefs.setString(remoteDirKey, config.remoteDir);
+        await prefs.setString(modeKey, mode.storageValue);
+        await prefs.setString(strategyKey, strategy.storageValue);
+      }
       final DateTime? last = lastSyncAt;
       if (last == null) {
         await prefs.remove(lastSyncAtKey);

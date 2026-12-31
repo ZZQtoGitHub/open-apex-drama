@@ -94,12 +94,7 @@ final Provider<List<WatchSnapshot>> continueWatchingProvider =
       if (history == null) {
         return const <WatchSnapshot>[];
       }
-      return List<WatchSnapshot>.unmodifiable(
-        <WatchSnapshot>[
-          for (final WatchSnapshot entry in history)
-            if (entry.isInProgress) entry,
-        ],
-      );
+      return WatchStore.continuingFrom(history);
     });
 
 /// 某部剧是否已收藏（详情页收藏态图标用）。纯内存派生值，无监听即可回收，
