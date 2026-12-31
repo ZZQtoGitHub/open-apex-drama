@@ -12,6 +12,8 @@ void main() {
   late bool supportsRanges;
   late bool validMp4;
   late bool changeRepresentation;
+  late int adjustLength;
+  late bool splitPrefix;
   Completer<void>? gate;
 
   setUp(() async {
@@ -19,6 +21,8 @@ void main() {
     supportsRanges = true;
     validMp4 = true;
     changeRepresentation = false;
+    adjustLength = 0;
+    splitPrefix = false;
     gate = null;
     media = Uint8List(EpisodeHeadCache.maxBytes + 128)
       ..setRange(4, 8, 'ftyp'.codeUnits)
@@ -39,7 +43,7 @@ void main() {
       }
       final parts = range!.substring(6).split('-');
       final start = int.parse(parts[0]);
-      final end = int.parse(parts[1]);
+      final end = int.parse(parts[1]).clamp(0, media.length - 1);
       final response = request.response;
       response.statusCode = HttpStatus.partialContent;
       response.headers.set(
@@ -51,7 +55,15 @@ void main() {
         'bytes $start-$end/${media.length}',
       );
       if (!validMp4) media[4] = 0;
-      response.add(Uint8List.sublistView(media, start, end + 1));
+      if (splitPrefix && start == 0) {
+        response.add(Uint8List.sublistView(media, 0, 6));
+        await response.flush();
+        response.add(Uint8List.sublistView(media, 6, end + 1 + adjustLength));
+      } else {
+        response.add(
+          Uint8List.sublistView(media, start, end + 1 + adjustLength),
+        );
+      }
       await response.close();
     });
   });
@@ -114,6 +126,32 @@ void main() {
       );
     },
   );
+
+  test(
+    'keeps a fragmented short file byte-for-byte without a tail request',
+    () async {
+      splitPrefix = true;
+      media = Uint8List.sublistView(media, 0, 16385)..last = 99;
+      final cache = createCache();
+      await cache.prepare();
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      final response = await (await client.getUrl(cache.playableUri!)).close();
+      expect(response.contentLength, media.length);
+      expect(await response.expand((part) => part).toList(), media);
+      expect(upstreamRanges, hasLength(1));
+    },
+  );
+
+  for (final delta in [-1, 1]) {
+    test('rejects fragmented prefix with length off by $delta', () async {
+      splitPrefix = true;
+      adjustLength = delta;
+      final cache = createCache();
+      await cache.prepare();
+      expect(cache.playableUri, isNull);
+    });
+  }
 
   test('falls back when the origin does not support byte ranges', () async {
     supportsRanges = false;

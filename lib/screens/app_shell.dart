@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -31,7 +33,8 @@ class AppShell extends ConsumerStatefulWidget {
   ConsumerState<AppShell> createState() => _AppShellState();
 }
 
-class _AppShellState extends ConsumerState<AppShell> with WidgetsBindingObserver {
+class _AppShellState extends ConsumerState<AppShell>
+    with WidgetsBindingObserver {
   // IndexedStack 页索引（与两套导航条目的 tab 一致）：
   // 0 首页 / 1 分类 / 2 看剧 / 3 榜单 / 4 最近更新 / 5 追剧 / 6 我的。
   // 榜单、最近更新只有桌面侧边栏展示，移动端底部导航不含；槽位始终在栈内，
@@ -86,12 +89,40 @@ class _AppShellState extends ConsumerState<AppShell> with WidgetsBindingObserver
   bool get _remoteInput =>
       FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
 
+  // Only cap the keep-alive LRU. Don't clear live or pending streams: an
+  // image still on screen can be reused even after its LRU entry expires.
+  int? _originalImageBudget;
+  bool _background = false;
+
+  void _setImageBudget(bool background) {
+    final original = _originalImageBudget;
+    if (original == null) return;
+    imageCache.maximumSizeBytes = math.min(
+      original,
+      (background ? 12 : 48) * 1024 * 1024,
+    );
+    if (background && !_background) HeicThumbnailCache.instance.trimMemory();
+    _background = background;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _setImageBudget(true);
+    } else if (state == AppLifecycleState.resumed) {
+      _setImageBudget(false);
+    }
+  }
+
   @override
   void didHaveMemoryPressure() => HeicThumbnailCache.instance.trimMemory();
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    final original = _originalImageBudget;
+    if (original != null) imageCache.maximumSizeBytes = original;
     FocusManager.instance.removeHighlightModeListener(_onHighlightModeChanged);
     for (final FocusNode node in _navNodes) {
       node.dispose();
@@ -137,6 +168,15 @@ class _AppShellState extends ConsumerState<AppShell> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS)) {
+      _originalImageBudget = imageCache.maximumSizeBytes;
+      final state = WidgetsBinding.instance.lifecycleState;
+      _setImageBudget(
+        state == AppLifecycleState.hidden || state == AppLifecycleState.paused,
+      );
+    }
     // 触屏与遥控器来回切换时要重建：否则上一次遥控留下的 _navHasFocus
     // 会一直压着信息流的 active，切回触屏后仍然是暂停状态。
     FocusManager.instance.addHighlightModeListener(_onHighlightModeChanged);
@@ -209,7 +249,11 @@ class _AppShellState extends ConsumerState<AppShell> with WidgetsBindingObserver
       }
       // 后台测速下载镜像，不阻塞启动和更新检查；结果供后续下载排序。
       unawaited(UpdateMirrorProbe.warmUp(currentVersion: info.version));
-      await UpdatePrompt.check(context, currentVersion: info.version, silent: true);
+      await UpdatePrompt.check(
+        context,
+        currentVersion: info.version,
+        silent: true,
+      );
     } catch (_) {
       // 插件未注册（测试环境）等情况：静默跳过。
     }
@@ -254,9 +298,7 @@ class _AppShellState extends ConsumerState<AppShell> with WidgetsBindingObserver
         const SizedBox.shrink(),
       if (_visited[1]) const CategoryScreen() else const SizedBox.shrink(),
       if (_visited[2])
-        WatchFeedScreen(
-          active: _index == 2 && !(_remoteInput && _navHasFocus),
-        )
+        WatchFeedScreen(active: _index == 2 && !(_remoteInput && _navHasFocus))
       else
         const SizedBox.shrink(),
       if (_visited[3])

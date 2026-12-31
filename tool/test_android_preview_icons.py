@@ -3,7 +3,36 @@ import json
 import unittest
 import zipfile
 
-from verify_android_perf_apk import verify_preview_icons
+from verify_android_perf_apk import compare_payloads, verify_preview_icons
+
+
+class PreviewPairTest(unittest.TestCase):
+    def build(self, compact, *, skip='', change='', extra=''):
+        result = io.BytesIO()
+        with zipfile.ZipFile(result, 'w') as apk:
+            apk.writestr('AndroidManifest.xml', str(compact))
+            apk.writestr('classes.dex', b'code')
+            apk.writestr('font', b'changed' if change == 'font' else b'font')
+            if extra:
+                apk.writestr(extra, b'unknown')
+            for name in ('app', 'apex_core', 'flutter', 'mpv', 'gojni', 'dartjni',
+                         'mediakitandroidhelper', 'datastore_shared_counter'):
+                if name != skip:
+                    apk.writestr('lib/arm64-v8a/lib' + name + '.so',
+                                 b'changed' if change == name else name.encode(),
+                                 zipfile.ZIP_DEFLATED if compact else zipfile.ZIP_STORED)
+        return result
+
+    def test_only_native_packaging_may_change(self):
+        direct = self.build(False)
+        self.assertEqual(compare_payloads(direct, self.build(True)), 10)
+        for other in (self.build(False), self.build(True, skip='mpv'),
+                      self.build(True, change='app'), self.build(True, change='font'),
+                      self.build(True, extra='unexpected')):
+            with self.assertRaises(ValueError):
+                compare_payloads(direct, other)
+        with self.assertRaises(ValueError):
+            compare_payloads(self.build(False, skip='gojni'), self.build(True, skip='gojni'))
 
 
 class PreviewIconsTest(unittest.TestCase):

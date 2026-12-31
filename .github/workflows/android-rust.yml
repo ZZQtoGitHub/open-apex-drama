@@ -83,7 +83,7 @@ jobs:
           cargo build --locked --release --manifest-path rust/Cargo.toml --target aarch64-linux-android
           install -Dm755 rust/target/aarch64-linux-android/release/libapex_core.so android/app/rust-jni/arm64-v8a/libapex_core.so
 
-      - name: Build ARM64 Rust coexist APK
+      - name: Build direct-load and compact ARM64 Rust coexist APKs
         env:
           ORG_GRADLE_PROJECT_apexCoexist: 'true'
           ORG_GRADLE_PROJECT_apexRust: 'true'
@@ -91,11 +91,14 @@ jobs:
           test ! -e android/key.properties
           sed -i '/^org.gradle.jvmargs=/d; /^org.gradle.workers.max=/d' android/gradle.properties
           printf '\norg.gradle.jvmargs=-Xmx3G -XX:MaxMetaspaceSize=1G -XX:ReservedCodeCacheSize=256m\norg.gradle.workers.max=2\n' >> android/gradle.properties
-          flutter build apk --release --target-platform android-arm64 --split-per-abi --dart-define=APEX_COEXIST=true --dart-define=APEX_RUST=true
+          flags=(--release --no-pub --target-platform android-arm64 --split-per-abi --dart-define=APEX_COEXIST=true --dart-define=APEX_RUST=true)
+          flutter build apk "${flags[@]}"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$RUNNER_TEMP/standard.apk"
+          ORG_GRADLE_PROJECT_apexCompact=true flutter build apk "${flags[@]}"
 
-      - name: Verify and stage Rust APK
+      - name: Verify signatures, compare both payloads and stage Rust APKs
         run: |
-          python3 tool/verify_android_perf_apk.py build/app/outputs/flutter-apk/app-arm64-v8a-release.apk --rust --output out --commit "$GITHUB_SHA"
+          python3 tool/verify_android_perf_apk.py "$RUNNER_TEMP/standard.apk" --rust --compact build/app/outputs/flutter-apk/app-arm64-v8a-release.apk --output out --commit "$GITHUB_SHA"
           cat out/build-info.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

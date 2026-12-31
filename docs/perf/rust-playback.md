@@ -1,6 +1,28 @@
-# Android ARM64 Rust 预览：连续播放和浏览的工作量对照
+# Android / iOS ARM64 Rust 预览：连续播放和浏览的工作量对照
 
-只面向 fork 的 `rust` 分支。安装包仍是 Flutter + media_kit + 原业务 SDK，Rust 处理弹幕排轨。保留独立包名 `com.apex.apexduanju.rust`、原版及性能版共存、上游更新隔离。不改变硬解选择、软解回退、正片缓冲、画质、播放倍速或弹幕轨道数。预览包使用临时签名，切换两次构建前请先备份 Rust 版数据；不要卸载其他版本。
+只面向 fork 的 `rust` 分支。安装包仍是 Flutter + media_kit + 原业务 SDK，Rust 处理弹幕排轨。保留独立包名 `com.apex.apexduanju.rust`、原版及性能版共存、上游更新隔离。不改变硬解选择、软解回退、正片缓冲、画质、播放倍速或弹幕轨道数。Android 预览包使用临时签名，切换两次构建前请先备份 Rust 版数据；不要卸载其他版本。
+
+## 第六版：和第五版 b9c6f372 比较
+
+Android 同一构建同时产出两种 ARM64 APK，**二选一**。标准版从安装包直接映射原生库，通常更省安装后的空间。文件名带 `compact` 的包用 Android 原生打包选项压缩相同的库，下载更小，但安装时系统要解压并另存它们。CI 验证签名一致、清单加载方式、8 个库的存储方式，以及除了清单之外每个文件解压后的内容。没有删减编解码器、业务 SDK、图标或播放功能。两种包都不是上游正式签名。
+
+移动端只收紧 Flutter 解码图像的保留预算，前台 48 MiB、隐藏或暂停时 12 MiB，不放宽启动时已有的更小上限。进入后台时另清一次内存中的 HEIC 缩略图，不删磁盘缓存。没有调整图片解码尺寸、视频画质或正片缓冲。滑回较远的图片时可能需要重新解码。Android 片头预取仍最多 1 MiB，校验响应范围后直接写入一份定长缓冲，不在交接时把所有网络分片再合并一遍。
+
+| 每组 144 张独立图片，Flutter `ImageCache.currentSizeBytes` 换算为 MiB | 第五版前台 → 后台 | 第六版前台 → 后台 |
+| --- | ---: | ---: |
+| Android 分支，384 × 576 | 99.56 → 99.56 | 47.25 → 11.81 |
+| iOS 分支，512 × 768 | 99.00 → 99.00 | 48.00 → 12.00 |
+
+复现：Flutter 3.47.9，给第五版副本只复制本版的 `test/mobile_cache_workload_test.dart`，两份源码各跑第一条，比较 `METRIC`。第二条在本版运行，额外约束上限和清理次数。测试挂载应用壳，在 Linux 上模拟移动平台和生命周期，逐张生成独立光栅图像并送入真实图片缓存。两版都检查第 1 张的可见监听、前台最近 24 张、恢复后最近 8 张仍可复用；短暂 inactive 不触发清理。计数不含未计入保留队列的活跃图片、GPU、播放器或原生堆；框架可能等到下一帧才释放句柄。**这不是手机进程内存或帧率实测。**
+
+```sh
+flutter test --concurrency=1 --reporter expanded --dart-define=CACHE_COMPARE_ONLY=true test/mobile_cache_workload_test.dart
+flutter test --concurrency=1 test/mobile_cache_workload_test.dart test/episode_head_cache_test.dart test/android_playback_resources_test.dart test/ui_layout_check_test.dart
+python3 -B tool/test_android_preview_icons.py
+python3 -B tool/test_verify_ios_perf_ipa.py
+```
+
+iOS 任务在 macOS 上为 `aarch64-apple-ios` 编译 Rust 静态库，在一次性检出中配置独立标识并链接进 Runner。主机用动态库运行排轨对照；设备包检查 Runner 的导出符号、Flutter AOT 的绑定、视频插件和真机架构。两端均用 `APEX_COEXIST=true` 隔离上游更新、`APEX_RUST=true` 启用排轨。IPA 未签名，自签时保持与其他版本不同的标识。真机复测重点：签名安装、首帧和有声画面、弹幕、切集与横竖屏、后台恢复、长列表往返、进度和同步；iOS 延用原有手动添加电视限制。
 
 ## 第五版：和第四版 11e685d6 比较
 

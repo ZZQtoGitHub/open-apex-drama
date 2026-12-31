@@ -34,7 +34,7 @@ def universal(slices, *, endian='>', wide=False):
             + b''.join(entries) + payload)
 
 
-def ipa(*, engine=None, runner=None, info_changes=None, extra=None, video=True):
+def ipa(*, engine=None, runner=None, info_changes=None, extra=None, video=True, aot=b''):
     root = 'Payload/Runner.app/'
     info = {'CFBundleIdentifier': 'com.apex.apexduanju.perf',
             'CFBundleDisplayName': 'ApexDrama 性能版',
@@ -46,7 +46,7 @@ def ipa(*, engine=None, runner=None, info_changes=None, extra=None, video=True):
         archive.writestr(root + 'Runner',
                          (thin() if runner is None else runner)
                          + (b'VideoOutputManager.Create' if video else b''))
-        archive.writestr(root + 'Frameworks/App.framework/App', thin())
+        archive.writestr(root + 'Frameworks/App.framework/App', thin() + aot)
         archive.writestr(root + 'Frameworks/Flutter.framework/Flutter',
                          thin() if engine is None else engine)
         if extra:
@@ -114,6 +114,19 @@ class MachOTests(unittest.TestCase):
 
 
 class IPATests(unittest.TestCase):
+    def test_rust_preview_requires_its_own_id_and_both_sides_of_ffi(self):
+        info = {'CFBundleIdentifier': 'com.apex.apexduanju.rust',
+                'CFBundleDisplayName': 'ApexDrama Rust'}
+        symbol = b'apex_danmaku_schedule_v1'
+        options = dict(info_changes=info, runner=thin() + b'_' + symbol, aot=symbol)
+        self.assertEqual(inspect(ipa(**options), rust=True)['rust_core']['symbol'],
+                         symbol.decode())
+        with self.assertRaises(ValueError):
+            inspect(ipa(**options))
+        for change in ({'info_changes': {}}, {'runner': thin()}, {'aot': b''}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                inspect(ipa(**{**options, **change}), rust=True)
+
     def test_thin_and_universal_device_frameworks(self):
         for engine in (thin(), universal([(ARM64, 0, thin())])):
             result = inspect(ipa(engine=engine))

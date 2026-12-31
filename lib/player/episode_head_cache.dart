@@ -61,16 +61,20 @@ class EpisodeHeadCache {
     }
     final String? etag = response.headers.value(HttpHeaders.etagHeader);
     if (etag != null && !etag.startsWith('W/')) _etag = etag;
-    final bytes = BytesBuilder(copy: false);
+    // The validated range bounds this allocation to maxBytes. Don't retain
+    // all network chunks alongside the flattened prefix at handoff.
+    final head = Uint8List(bounds.end + 1);
+    var received = 0;
     await for (final chunk in response) {
-      if (bytes.length + chunk.length > bounds.end + 1) {
+      if (_closed) return;
+      if (received + chunk.length > head.length) {
         throw const HttpException('Oversized prefix');
       }
-      bytes.add(chunk);
+      head.setRange(received, received + chunk.length, chunk);
+      received += chunk.length;
     }
     if (_closed) return;
-    final head = bytes.takeBytes();
-    if (head.length != bounds.end + 1 ||
+    if (received != head.length ||
         head.length < 12 ||
         String.fromCharCodes(head.sublist(4, 8)) != 'ftyp') {
       throw const HttpException('Expected a complete MP4 prefix');

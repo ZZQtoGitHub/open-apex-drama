@@ -104,7 +104,7 @@ def check_macho(stream, binary_size=None):
     return signed
 
 
-def inspect(path):
+def inspect(path, *, rust=False):
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         if len(names) != len(set(names)):
@@ -113,9 +113,11 @@ def inspect(path):
             raise ValueError('Unsafe IPA path')
         root = 'Payload/Runner.app/'
         info = plistlib.loads(archive.read(root + 'Info.plist'))
-        if info.get('CFBundleIdentifier') != 'com.apex.apexduanju.perf':
+        bundle = 'com.apex.apexduanju.rust' if rust else 'com.apex.apexduanju.perf'
+        label = 'ApexDrama Rust' if rust else 'ApexDrama 性能版'
+        if info.get('CFBundleIdentifier') != bundle:
             raise ValueError('Unexpected bundle identifier')
-        if info.get('CFBundleDisplayName') != 'ApexDrama 性能版':
+        if info.get('CFBundleDisplayName') != label:
             raise ValueError('Unexpected application display name')
         if info.get('CFBundleSupportedPlatforms') != ['iPhoneOS']:
             raise ValueError('Expected device IPA, not simulator')
@@ -134,7 +136,17 @@ def inspect(path):
         problems = check_ios(archive)
         if problems:
             raise ValueError('; '.join(problems))
-        return {'bundle_identifier': info['CFBundleIdentifier'],
+        extra = {}
+        if rust:
+            # The macOS job additionally checks the final Runner's export trie
+            # with dyld_info. Also require the Dart binding inside the IPA.
+            symbol = b'apex_danmaku_schedule_v1'
+            if b'_' + symbol not in archive.read(root + 'Runner'):
+                raise ValueError('Missing Rust entry point in Runner')
+            if symbol not in archive.read(root + 'Frameworks/App.framework/App'):
+                raise ValueError('Missing Rust binding in Flutter AOT')
+            extra['rust_core'] = {'library': 'Runner', 'symbol': symbol.decode()}
+        return {**extra, 'bundle_identifier': info['CFBundleIdentifier'],
                 'display_name': info['CFBundleDisplayName'],
                 'version': info.get('CFBundleShortVersionString'),
                 'build_number': info.get('CFBundleVersion'),
@@ -149,10 +161,11 @@ def main():
     parser.add_argument('ipa', type=Path)
     parser.add_argument('--commit', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--rust', action='store_true')
     args = parser.parse_args()
     if not re.fullmatch('[0-9a-f]{40}', args.commit):
         parser.error('Expected full Git commit SHA')
-    info = inspect(args.ipa)
+    info = inspect(args.ipa, rust=args.rust)
     with args.ipa.open('rb') as stream:
         checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
     info.update(commit=args.commit, sha256=checksum, bytes=args.ipa.stat().st_size,

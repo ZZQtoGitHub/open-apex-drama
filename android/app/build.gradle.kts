@@ -35,6 +35,11 @@ android {
 
     if (apexRust) {
         sourceSets.getByName("main").jniLibs.srcDir("rust-jni")
+        // Same ARM64 payload, different install trade-off. The default APK
+        // remains directly mappable; only the optional compact APK extracts.
+        if (providers.gradleProperty("apexCompact").orNull == "true") {
+            packaging.jniLibs.useLegacyPackaging = true
+        }
     }
 
     compileOptions {

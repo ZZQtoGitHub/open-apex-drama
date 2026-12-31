@@ -1,4 +1,5 @@
 import 'dart:ffi';
+import 'dart:io' show Platform;
 
 import 'package:ffi/ffi.dart';
 
@@ -133,14 +134,19 @@ class _RustScheduler extends DanmakuScheduler {
     : _rows = calloc<_Row>(lanes + DanmakuScheduler.batchSize),
       super._();
 
-  // CI uses an absolute path to the Linux host build. Android loads only
-  // the packaged library; a Rust build must never silently use Dart instead.
+  // iOS links the core into Runner. Android loads the packaged .so and
+  // host tests supply a library path. Never silently fall back to Dart.
   static const _library = String.fromEnvironment(
     'APEX_RUST_LIB',
     defaultValue: 'libapex_core.so',
   );
-  static final _Schedule _schedule = DynamicLibrary.open(_library)
-      .lookupFunction<_NativeSchedule, _Schedule>('apex_danmaku_schedule_v1');
+  static final _Schedule _schedule =
+      (Platform.isIOS
+              ? DynamicLibrary.process()
+              : DynamicLibrary.open(_library))
+          .lookupFunction<_NativeSchedule, _Schedule>(
+            'apex_danmaku_schedule_v1',
+          );
   final Pointer<_Row> _rows;
 
   @override

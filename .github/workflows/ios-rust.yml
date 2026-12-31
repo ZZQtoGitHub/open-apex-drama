@@ -1,0 +1,95 @@
+name: iOS Rust coexist unsigned IPA
+
+on:
+  push:
+    branches: [rust]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-rust:
+    if: github.repository == 'ZZQtoGitHub/open-apex-drama' && github.ref == 'refs/heads/rust'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: '1.85.1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - name: Build macOS test library and iPhoneOS static library
+        working-directory: rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-ios
+          cargo test --locked
+          cargo build --release --locked
+          IPHONEOS_DEPLOYMENT_TARGET=15.0 CARGO_PROFILE_RELEASE_STRIP=none cargo rustc \
+            --release --locked --lib --target aarch64-apple-ios --crate-type staticlib
+          test -s target/aarch64-apple-ios/release/libapex_core.a
+
+      - name: Resolve dependencies and test IPA verification
+        run: |
+          flutter pub get
+          python3 -B tool/test_verify_ios_perf_ipa.py
+      - name: Test update isolation, Rust FFI and mobile cache on the host
+        run: >-
+          flutter test --concurrency=1 --reporter expanded
+          --dart-define=APEX_COEXIST=true --dart-define=APEX_RUST=true
+          --dart-define=APEX_RUST_LIB="$GITHUB_WORKSPACE/rust/target/release/libapex_core.dylib"
+          test/update_coexist_test.dart test/danmaku_scheduler_test.dart
+          test/danmaku_layer_test.dart test/mobile_cache_workload_test.dart
+
+      - name: Configure isolated Runner in the disposable checkout
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          project = Path('ios/Runner.xcodeproj/project.pbxproj')
+          text = project.read_text()
+          old = 'PRODUCT_BUNDLE_IDENTIFIER = com.apex.apexduanju;'
+          if text.count(old) != 3:
+              raise SystemExit('Unexpected Runner build configurations')
+          project.write_text(text.replace(old, old[:-1] + '.rust;'))
+          path = Path('ios/Runner/Info.plist')
+          info = plistlib.loads(path.read_bytes())
+          info['CFBundleDisplayName'] = info['CFBundleName'] = 'ApexDrama Rust'
+          path.write_bytes(plistlib.dumps(info))
+          PY
+          # Dart resolves this ABI dynamically. Keep the entry point alive and
+          # exported without hiding symbols used by the other native plugins.
+          printf '\n%s\n' 'OTHER_LDFLAGS = $(inherited) -Wl,-u,_apex_danmaku_schedule_v1 -Wl,-export_dynamic "$(SRCROOT)/../rust/target/aarch64-apple-ios/release/libapex_core.a"' >> ios/Flutter/Release.xcconfig
+
+      - name: Build iOS device release without signing
+        run: flutter build ios --release --no-codesign --dart-define=APEX_COEXIST=true --dart-define=APEX_RUST=true
+
+      - name: Verify exported ABI and package unsigned IPA
+        run: |
+          app=build/ios/iphoneos/Runner.app
+          xcrun dyld_info -exports "$app/Runner" > "$RUNNER_TEMP/runner-exports.txt"
+          grep -w '_apex_danmaku_schedule_v1' "$RUNNER_TEMP/runner-exports.txt"
+          mkdir -p out build/ios/rust-package/Payload
+          cp -R "$app" build/ios/rust-package/Payload/
+          ipa="ApexDrama-rust-${GITHUB_SHA:0:8}_ios_unsigned.ipa"
+          (cd build/ios/rust-package && ditto -c -k --norsrc --keepParent Payload "$GITHUB_WORKSPACE/out/$ipa")
+          python3 tool/verify_darwin_video_plugin.py ios "out/$ipa"
+          python3 tool/verify_ios_perf_ipa.py "out/$ipa" --rust --commit "$GITHUB_SHA" --output out
+          cat out/ios-build-info.json >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ApexDrama-rust-ios-unsigned-${{ github.sha }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30

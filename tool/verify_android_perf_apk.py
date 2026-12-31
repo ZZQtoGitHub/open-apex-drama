@@ -30,7 +30,27 @@ def verify_preview_icons(archive, aot):
         raise ValueError('Missing MaterialIcons font or binding')
 
 
-def verify(apk, sdk, *, rust=False):
+def compare_payloads(standard, compact):
+    """Signing blocks are outside the ZIP payload; only extraction policy may differ."""
+    required = {'lib/arm64-v8a/' + name + '.so' for name in (
+        'libapp', 'libapex_core', 'libflutter', 'libmpv', 'libgojni', 'libdartjni',
+        'libmediakitandroidhelper', 'libdatastore_shared_counter')}
+    with zipfile.ZipFile(standard) as direct, zipfile.ZipFile(compact) as small:
+        entries = set(direct.namelist())
+        for apk, method in [(direct, zipfile.ZIP_STORED), (small, zipfile.ZIP_DEFLATED)]:
+            if len(apk.namelist()) != len(entries) or set(apk.namelist()) != entries:
+                raise ValueError('Duplicate or different APK members')
+            if {n for n in entries if n.endswith('.so')} != required:
+                raise ValueError('Unexpected native library set')
+            if any(apk.getinfo(n).compress_type != method for n in required):
+                raise ValueError('Unexpected native library packaging')
+        for name in entries - {'AndroidManifest.xml'}:
+            if direct.read(name) != small.read(name):
+                raise ValueError(f'APK payload changed: {name}')
+        return len(entries) - 1
+
+
+def verify(apk, sdk, *, rust=False, compact=False):
     app_id = 'com.apex.apexduanju.rust' if rust else 'com.apex.apexduanju.perf'
     label = 'ApexDrama Rust' if rust else 'ApexDrama 性能版'
     extra = {}
@@ -81,12 +101,29 @@ def verify(apk, sdk, *, rust=False):
         raise ValueError('APK launcher label is not distinguishable')
     if 'application-debuggable' in badging:
         raise ValueError('Expected release-mode APK, not a debuggable build')
-    subprocess.run([str(aapt.parent / 'apksigner'), 'verify', str(apk)],
-                   check=True, capture_output=True)
+    signed = subprocess.check_output([str(aapt.parent / 'apksigner'), 'verify',
+                                      '--print-certs', str(apk)], text=True)
+    if rust:
+        subprocess.run([str(aapt.parent / 'zipalign'), '-c', '-P', '16', '4', str(apk)],
+                       check=True, capture_output=True)
+        xml = subprocess.check_output([str(aapt), 'dump', 'xmltree', str(apk),
+                                       'AndroidManifest.xml'], text=True)
+        flags = [line for line in xml.splitlines() if 'android:extractNativeLibs' in line]
+        if len(flags) > 1 or (not flags and not compact):
+            raise ValueError('Missing or ambiguous native library policy')
+        if flags:
+            value = re.search(r'\(type 0x12\)(0x[0-9a-fA-F]+)', flags[0])
+            if not value or bool(int(value[1], 16)) != compact:
+                raise ValueError('Incorrect extractNativeLibs flag')
+        extra['native_packaging'] = 'extract' if compact else 'direct'
+    signers = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)$',
+                         signed, re.MULTILINE)
+    if len(signers) != 1:
+        raise ValueError('Expected exactly one APK signer')
     return {'application_id': package[1], 'version_code': int(package[2]),
             'version_name': package[3], 'label': label, **extra,
             'abis': abis, 'signature_verified': True, 'signing': 'temporary test key',
-            'build_mode': 'release', 'upstream_auto_update': 'disabled'}
+            'build_mode': 'release', 'upstream_auto_update': 'disabled'}, signers[0]
 
 
 def main():
@@ -95,11 +132,21 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--commit', required=True)
     parser.add_argument('--rust', action='store_true')
+    parser.add_argument('--compact', type=Path)
     args = parser.parse_args()
+    if args.compact and not args.rust:
+        parser.error('Compact packaging is only enabled for Rust previews')
     if not re.fullmatch(r'[0-9a-f]{40}', args.commit):
         parser.error('Expected full Git commit SHA')
     sdk = Path(os.environ.get('ANDROID_SDK_ROOT') or os.environ['ANDROID_HOME'])
-    metadata = verify(args.apk, sdk, rust=args.rust)
+    metadata, signer = verify(args.apk, sdk, rust=args.rust)
+    if args.compact:
+        other, other_signer = verify(args.compact, sdk, rust=True, compact=True)
+        if signer != other_signer or other != dict(metadata, native_packaging='extract'):
+            raise ValueError('APK metadata or signer mismatch')
+        members = compare_payloads(args.apk, args.compact)
+        if args.compact.stat().st_size >= args.apk.stat().st_size:
+            raise ValueError('Compact APK did not get smaller')
     metadata['commit'] = args.commit
     with args.apk.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -109,7 +156,16 @@ def main():
     variant = 'rust' if args.rust else 'perf'
     name = f"ApexDrama-{variant}-v{metadata['version_name']}-{args.commit[:8]}-arm64-v8a.apk"
     shutil.copyfile(args.apk, args.output / name)
-    (args.output / 'SHA256SUMS').write_text(f'{digest}  {name}\n')
+    sums = f'{digest}  {name}\n'
+    if args.compact:
+        small_name = name.replace('-arm64-v8a.apk', '-compact-arm64-v8a.apk')
+        with args.compact.open('rb') as stream:
+            small_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        metadata['compact'] = dict(other, sha256=small_digest, bytes=args.compact.stat().st_size,
+                                   same_signer=True, identical_non_manifest_entries=members)
+        shutil.copyfile(args.compact, args.output / small_name)
+        sums += f'{small_digest}  {small_name}\n'
+    (args.output / 'SHA256SUMS').write_text(sums)
     (args.output / 'build-info.json').write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2) + '\n')
     print(json.dumps(metadata, ensure_ascii=False))
